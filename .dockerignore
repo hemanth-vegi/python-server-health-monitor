@@ -1,0 +1,10 @@
+.git/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+tests/
+health_history.db*
+server_health.log*
+server_health_report.txt

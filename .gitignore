@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime outputs
+health_history.db
+health_history.db-wal
+health_history.db-shm
+server_health.log*
+server_health_report.txt

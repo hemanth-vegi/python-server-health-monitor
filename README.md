@@ -1,90 +1,57 @@
-# Python Server Health Monitor
+# Python Server Health Monitor (v3.0)
 
-A Python-based system monitoring tool that tracks CPU, memory, and disk usage, detects high resource utilization, and records monitoring results in a log file.
+A lightweight, real-time Python system and service observability tool with a `rich` terminal dashboard, a zero-dependency local Web Dashboard, SQLite history tracking, HTTP endpoint monitoring, and asynchronous webhook alerting.
 
 ## Features
 
-- **System Monitoring:** Collects actual CPU, memory, and disk usage using `psutil`.
-- **Configurable Thresholds:** Loads warning limits and monitoring intervals from a YAML configuration file.
-- **Smart Alerts:** Generates alerts when resource usage crosses a threshold and reports when usage returns to normal.
-- **Continuous Monitoring:** Checks system health at a configurable interval.
-- **Logging:** Saves timestamped monitoring results to a report file.
-- **Error-Free Shutdown:** Stops monitoring safely using `Ctrl+C`.
+- **Live Terminal Dashboard (`rich`):** Color-coded CPU, Memory, and Disk bars, real-time Network/Disk I/O throughput, multi-drive status, Top 5 processes, HTTP service checks with latency, and a live event log (with safe ASCII fallback on Windows `cp1252` consoles).
+- **Local Web Observability Dashboard:** Zero-dependency HTTP server (`--web` or `--with-web`) serving live KPI cards, interactive HTML5 Canvas history charts (1h / 6h / 24h / 7d), Top Processes, multi-drive storage, service checks, alert history, and one-click CSV export.
+- **SQLite History & Retention:** Logs resource + I/O samples and alert incidents to `health_history.db` (WAL mode + timestamp indexes + automatic v2->v3 schema migration) with 30-day retention.
+- **HTTP Health Checks:** Monitors one or more HTTP endpoints configured in `config.yaml` and alerts when a service goes down or recovers.
+- **Smart Async Alerting:** Fires alerts after `N` consecutive breaches, supports `WARNING -> CRITICAL` escalation, sends recovery notifications, and retries transient webhook failures (Discord, Telegram with `chat_id`, Slack, or generic JSON).
 
-## Technologies Used
+## Quick Start
 
-- Python
-- psutil
-- PyYAML
-- YAML
-- PowerShell / Windows
+```bash
+pip install -r requirements.txt
+
+# Start the live terminal dashboard
+python server_health.py
+
+# Start the Web Dashboard (default: 127.0.0.1:8080)
+python server_health.py --web --port 8080
+
+# Run both terminal + web dashboards together
+python server_health.py --with-web
+
+# Run a single snapshot and exit
+python server_health.py --once
+
+# View 24-hour (or custom) summary + recent alerts
+python server_health.py --summary --hours 72
+
+# Export historical metrics to CSV
+python server_health.py --export health_24h.csv --hours 24
+```
+
+## Running Tests
+
+```bash
+pytest -v
+```
 
 ## Project Structure
 
 ```text
-python-server-health-monitor/
-├── server_health.py
-├── config.yaml
-└── README.md
+Python-Server-Health-Monitor-Work/
+├── server_health.py    # CLI entrypoint, orchestration, HTTP checks, CSV export
+├── telemetry.py        # Multi-drive disks, Network/Disk I/O rates, Top Processes, host info
+├── dashboard.py        # Rich live terminal UI rendering
+├── web_dashboard.py    # Zero-dependency local Web UI and JSON/CSV API server
+├── database.py         # SQLite persistence (health_checks + alerts tables, migration, retention)
+├── alerting.py         # Async webhook AlertManager with escalation and retries
+├── config.yaml         # Thresholds, HTTP health checks, and webhook configuration
+├── requirements.txt    # Python dependencies
+└── tests/
+    └── test_monitor.py # Unit & API tests for DB, telemetry, alerting, dashboard, and web UI
 ```
-
-The monitoring report, `server_health_report.txt`, is generated automatically when the program runs.
-
-## Configuration
-
-The `config.yaml` file contains the monitoring thresholds and interval.
-
-```yaml
-cpu_limit: 80
-memory_limit: 80
-disk_limit: 80
-interval_seconds: 5
-```
-
-You can modify these values without changing the Python monitoring logic.
-
-## Installation and Usage
-
-### 1. Install Python dependencies
-
-```bash
-python -m pip install psutil pyyaml
-```
-
-### 2. Run the monitor
-
-Make sure `server_health.py` and `config.yaml` are in the same folder, then run:
-
-```bash
-python server_health.py
-```
-
-### 3. Stop monitoring
-
-Press `Ctrl+C` in the terminal.
-
-## Sample Output
-
-```text
-CPU: 13.8% - Normal
-Memory: 82.8% - WARNING
-ALERT: Memory usage reached 82.8%!
-Disk: 62.5% - Normal
-```
-
-*Actual readings vary depending on system usage.*
-
-## Learning Outcomes
-
-This project helped me practise Python automation, system resource monitoring, configuration management with YAML, threshold-based alerts, and timestamped logging.
-
-## Future Improvements
-
-- Linux system monitoring
-- Remote server monitoring
-- Email or other notification integrations
-- Dashboard for visualizing system metrics
-
----
-
-**Status:** Personal learning project in development.

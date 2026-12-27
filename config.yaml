@@ -2,3 +2,32 @@ cpu_limit: 80
 memory_limit: 80
 disk_limit: 80
 interval_seconds: 5
+
+# Critical thresholds (higher than warning limits)
+cpu_critical: 90
+memory_critical: 90
+disk_critical: 90
+
+# HTTP health check configuration (supports single health_check or list health_checks)
+health_check:
+  enabled: true
+  name: "Local Proxy"
+  url: "http://127.0.0.1:8765/v1/models"
+  timeout_seconds: 5
+
+# Asynchronous alerting configuration (v2.1)
+alerts:
+  enabled: true
+  # Consecutive breaching checks required before an alert fires
+  consecutive_checks: 3
+  # Network timeout (seconds) for webhook delivery
+  timeout_seconds: 5
+  # Send a webhook notification when a metric recovers to OK
+  send_recovery: true
+  # Retry count on transient webhook delivery failure
+  max_retries: 2
+  webhooks:
+    - name: "primary"
+      url: ""            # e.g. https://discord.com/api/webhooks/...
+      type: "discord"    # "discord", "telegram", "slack", or "generic"
+      # chat_id: ""      # required when type is "telegram"

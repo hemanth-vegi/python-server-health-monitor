@@ -1,0 +1,16 @@
+services:
+  health-monitor:
+    build: .
+    container_name: server-health-monitor
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - monitor_data:/app/data
+    environment:
+      - TZ=UTC
+      - HEALTH_DB_PATH=/app/data/health_history.db
+
+volumes:
+  monitor_data:
