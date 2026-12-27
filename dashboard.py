@@ -1,4 +1,4 @@
-"""Live terminal dashboard rendering using rich (v3.0).
+"""Live terminal dashboard rendering using rich (v4.0).
 
 Color coding:
 - green  -> usage below the YAML warning threshold (normal)

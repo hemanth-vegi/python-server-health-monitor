@@ -15,7 +15,7 @@ health_check:
   url: "http://127.0.0.1:8765/v1/models"
   timeout_seconds: 5
 
-# Asynchronous alerting configuration (v2.1)
+# Asynchronous alerting configuration (v4.0)
 alerts:
   enabled: true
   # Consecutive breaching checks required before an alert fires
@@ -31,3 +31,21 @@ alerts:
       url: ""            # e.g. https://discord.com/api/webhooks/...
       type: "discord"    # "discord", "telegram", "slack", or "generic"
       # chat_id: ""      # required when type is "telegram"
+
+# Multi-host ingest authentication (v4.0)
+# Can also be supplied via the HEALTH_API_TOKEN environment variable or --api-token.
+api_token: ""
+
+# Optional central collector URL used when running with --agent
+# server_url: "http://127.0.0.1:8080"
+
+# Rolling Z-score anomaly detection (v4.0)
+anomaly:
+  enabled: true
+  window_size: 30
+  z_threshold: 3.0
+  min_samples: 10
+  min_std_percent: 1.0
+  min_std_latency_ms: 5.0
+  # Dispatch an ANOMALY webhook alert via AlertManager when a spike is detected
+  alert_on_anomaly: true

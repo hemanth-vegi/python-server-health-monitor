@@ -1,8 +1,20 @@
-"""Extended system telemetry: multi-drive disks, Network/Disk I/O rates, and top processes (v3.0)."""
+"""Extended system telemetry & Z-score anomaly detection (v4.0).
+
+Provides:
+- collect_system_info()    : hostname, OS, CPU count, uptime, boot time
+- collect_core_metrics()   : CPU, Memory, and primary Disk usage
+- collect_all_disks()      : per-mountpoint disk usage
+- collect_top_processes()  : top processes sorted by memory/CPU
+- IOTracker                : Network and Disk throughput rates (KB/s)
+- AnomalyDetector          : rolling Z-score spike detector (default last 30 samples)
+"""
+import math
 import platform
 import socket
 import sys
+import threading
 import time
+from collections import deque
 from datetime import datetime
 
 import psutil
@@ -16,7 +28,7 @@ def _bytes_to_gb(num_bytes):
     return round(num_bytes / (1024 ** 3), 2)
 
 
-def collect_system_info():
+def collect_system_info(hostname=None):
     boot_ts = psutil.boot_time()
     uptime_seconds = max(0, int(time.time() - boot_ts))
     days, rem = divmod(uptime_seconds, 86400)
@@ -30,7 +42,7 @@ def collect_system_info():
     parts.append(f"{minutes}m")
 
     return {
-        "hostname": socket.gethostname(),
+        "hostname": (hostname or "").strip() or socket.gethostname(),
         "os": f"{platform.system()} {platform.release()}",
         "cpu_cores": psutil.cpu_count(logical=True) or 1,
         "uptime": " ".join(parts),
@@ -154,3 +166,168 @@ class IOTracker:
         self._last_net = net
         self._last_disk = disk
         return rates
+
+
+def _compute_stats(values):
+    n = len(values)
+    mean = sum(values) / n
+    variance = sum((v - mean) ** 2 for v in values) / n
+    return mean, math.sqrt(variance)
+
+
+class AnomalyDetector:
+    """Rolling Z-score spike detector across CPU, Memory, and HTTP latency metrics.
+
+    Compares each incoming observation against the prior `window_size` samples
+    (default 30) for the same `(host, metric)`. A floor `min_std` prevents
+    false positives when the baseline is completely flat.
+    """
+
+    def __init__(
+        self,
+        window_size=30,
+        z_threshold=3.0,
+        min_samples=10,
+        min_std_percent=1.0,
+        min_std_latency_ms=5.0,
+        enabled=True,
+    ):
+        self._lock = threading.Lock()
+        self.window_size = max(5, int(window_size))
+        self.z_threshold = float(z_threshold)
+        self.min_samples = max(3, int(min_samples))
+        self.min_std_percent = max(0.1, float(min_std_percent))
+        self.min_std_latency_ms = max(1.0, float(min_std_latency_ms))
+        self.enabled = bool(enabled)
+        self._windows = {}
+
+    def reconfigure(
+        self,
+        window_size=None,
+        z_threshold=None,
+        min_samples=None,
+        min_std_percent=None,
+        min_std_latency_ms=None,
+        enabled=None,
+    ):
+        with self._lock:
+            if window_size is not None:
+                new_size = max(5, int(window_size))
+                if new_size != self.window_size:
+                    self.window_size = new_size
+                    self._windows = {k: deque(v, maxlen=new_size) for k, v in self._windows.items()}
+            if z_threshold is not None:
+                self.z_threshold = float(z_threshold)
+            if min_samples is not None:
+                self.min_samples = max(3, int(min_samples))
+            if min_std_percent is not None:
+                self.min_std_percent = max(0.1, float(min_std_percent))
+            if min_std_latency_ms is not None:
+                self.min_std_latency_ms = max(1.0, float(min_std_latency_ms))
+            if enabled is not None:
+                self.enabled = bool(enabled)
+
+    def observe(self, host, metric, value, timestamp=None, unit="%", min_std=None):
+        """Record a sample and return an anomaly dict if it spikes, else None."""
+        val = float(value)
+        if not math.isfinite(val):
+            return None
+        host_name = (host or "").strip() or socket.gethostname() or "localhost"
+        ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        key = (host_name, metric)
+
+        with self._lock:
+            buf = self._windows.get(key)
+            if buf is None:
+                buf = deque(maxlen=self.window_size)
+                self._windows[key] = buf
+
+            anomaly = None
+            if self.enabled and len(buf) >= self.min_samples:
+                mean, std = _compute_stats(buf)
+                floor = min_std
+                if floor is None:
+                    floor = self.min_std_latency_ms if unit == "ms" else self.min_std_percent
+                effective_std = max(std, floor)
+                z_score = (val - mean) / effective_std
+                if z_score >= self.z_threshold:
+                    anomaly = {
+                        "host": host_name,
+                        "metric": metric,
+                        "value": round(val, 2),
+                        "mean": round(mean, 2),
+                        "std": round(std, 2),
+                        "z_score": round(z_score, 2),
+                        "threshold": self.z_threshold,
+                        "timestamp": ts,
+                        "unit": unit,
+                        "message": (
+                            f"ANOMALY: {metric} spiked to {val:.1f}{unit} "
+                            f"(baseline {mean:.1f}{unit}, z={z_score:.2f})"
+                        ),
+                    }
+
+            buf.append(val)
+            return anomaly
+
+    def observe_snapshot(self, snapshot, host=None):
+        """Evaluate CPU, Memory, and HTTP endpoint latencies in a snapshot."""
+        host_name = (
+            (host or "").strip()
+            or (snapshot.get("host") or "").strip()
+            or ((snapshot.get("system") or {}).get("hostname") or "").strip()
+            or socket.gethostname()
+            or "localhost"
+        )
+        ts = snapshot.get("timestamp") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        anomalies = []
+
+        for m in snapshot.get("metrics") or []:
+            name = m.get("name")
+            if name in ("CPU", "Memory") and m.get("usage") is not None:
+                hit = self.observe(host_name, name, m["usage"], timestamp=ts, unit="%")
+                if hit is not None:
+                    anomalies.append(hit)
+
+        for ep in snapshot.get("endpoints") or []:
+            lat = ep.get("latency_ms")
+            if ep.get("ok") and lat is not None:
+                metric_name = f"Latency:{ep.get('name', 'service')}"
+                hit = self.observe(host_name, metric_name, lat, timestamp=ts, unit="ms")
+                if hit is not None:
+                    anomalies.append(hit)
+
+        return anomalies
+
+    @staticmethod
+    def evaluate_series(
+        rows,
+        window_size=30,
+        z_threshold=3.0,
+        min_samples=10,
+        min_std_percent=1.0,
+        metrics=("cpu", "memory"),
+    ):
+        """Detect spike markers on chronological history rows for chart annotations."""
+        detector = AnomalyDetector(
+            window_size=window_size,
+            z_threshold=z_threshold,
+            min_samples=min_samples,
+            min_std_percent=min_std_percent,
+            enabled=True,
+        )
+        markers = []
+        for idx, row in enumerate(rows):
+            row_host = row.get("host") or "default"
+            ts = row.get("timestamp", "")
+            for metric_key in metrics:
+                val = row.get(metric_key)
+                if val is None:
+                    continue
+                label = "CPU" if metric_key == "cpu" else ("Memory" if metric_key == "memory" else metric_key.title())
+                hit = detector.observe(row_host, label, val, timestamp=ts, unit="%")
+                if hit is not None:
+                    hit["index"] = idx
+                    hit["series"] = metric_key
+                    markers.append(hit)
+        return markers
