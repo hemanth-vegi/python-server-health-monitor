@@ -61,7 +61,7 @@ class Dashboard:
         else:
             self._events.append(f"[dim]{ts}[/dim] {message}")
 
-    def render(self, metrics, endpoints=None, io_rates=None, disks=None, processes=None):
+    def render(self, metrics, endpoints=None, io_rates=None, disks=None, processes=None, probes=None):
         table = Table(expand=True, show_header=True, header_style="bold cyan")
         table.add_column("Metric", style="bold")
         table.add_column("Usage", justify="right")
@@ -113,14 +113,14 @@ class Dashboard:
                 )
             panels.append(Panel(proc_table, title="Top Processes", border_style="yellow"))
 
-        if endpoints:
+        if endpoints or probes:
             ep_table = Table(expand=True, show_header=True, header_style="bold cyan")
             ep_table.add_column("Service", style="bold")
             ep_table.add_column("URL")
             ep_table.add_column("Latency", justify="right")
             ep_table.add_column("Status")
 
-            for ep in endpoints:
+            for ep in endpoints or []:
                 ok = ep["ok"]
                 color = "green" if ok else "red"
                 latency = f"{ep['latency_ms']:.0f} ms" if ep.get("latency_ms") is not None else "-"
@@ -128,6 +128,23 @@ class Dashboard:
                 ep_table.add_row(
                     ep["name"],
                     ep["url"],
+                    latency,
+                    Text(status_label, style=color),
+                )
+            for pr in probes or []:
+                p_type = str(pr.get("type") or "probe").upper()
+                sev = str(pr.get("severity") or ("OK" if pr.get("ok") else "CRITICAL")).upper()
+                color = "green" if sev == "OK" else ("yellow" if sev == "WARNING" else "red")
+                latency = f"{pr['latency_ms']:.0f} ms" if pr.get("latency_ms") is not None else "-"
+                if p_type == "TLS" and pr.get("days_remaining") is not None:
+                    status_label = f"{sev} ({pr['days_remaining']:.1f}d left)"
+                elif p_type == "DNS" and pr.get("ok"):
+                    status_label = f"UP ({pr.get('ip_count', 0)} IP)"
+                else:
+                    status_label = "UP" if pr.get("ok") else f"DOWN ({pr.get('error') or 'failed'})"
+                ep_table.add_row(
+                    f"[{p_type}] {pr['name']}",
+                    pr.get("url") or pr.get("target") or "",
                     latency,
                     Text(status_label, style=color),
                 )

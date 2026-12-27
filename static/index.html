@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Server Health Monitor v7.0</title>
+<link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="title-row">
+        <h1>Server Health Monitor <span style="color:var(--accent)">v7.0</span></h1>
+        <span id="conn-pill" class="conn-pill"><span class="conn-dot"></span><span id="conn-text">Connecting...</span></span>
+        <span id="silence-indicator" class="silence-pill" style="display:none;">SILENCED</span>
+      </div>
+      <div class="meta" id="sys-meta">Complete Modular Observability Platform • Loading host info...</div>
+    </div>
+    <div class="controls">
+      <select id="host-select" aria-label="Select host">
+        <option value="all">All Hosts</option>
+      </select>
+      <select id="hours-select" aria-label="Select time range">
+        <option value="1">Last 1h</option>
+        <option value="6">Last 6h</option>
+        <option value="24" selected>Last 24h</option>
+        <option value="168">Last 7d</option>
+        <option value="720">Last 30d</option>
+      </select>
+      <button id="theme-toggle-btn" type="button" title="Toggle Dark / Light theme (t)">Light Mode</button>
+      <button id="thresholds-btn" type="button" title="Edit warning and critical thresholds live">Thresholds</button>
+      <button id="silence-15m-btn" class="btn-warn" type="button" title="Suppress outbound alerts for 15 minutes">Silence 15m</button>
+      <button id="silence-1h-btn" class="btn-warn" type="button" title="Suppress outbound alerts for 1 hour">Silence 1h</button>
+      <a class="btn btn-accent" id="report-html-link" href="/api/report?format=html&hours=24">Report HTML</a>
+      <a class="btn" id="report-md-link" href="/api/report?format=md&hours=24">Report MD</a>
+      <button id="test-webhook-btn" class="btn-accent" type="button">Test Alert</button>
+      <a class="btn" id="csv-link" href="/api/export.csv?hours=24">Export CSV</a>
+      <button id="refresh-btn" type="button" title="Refresh data (r)">Refresh</button>
+    </div>
+  </header>
+
+  <div id="node-strip" class="node-strip"></div>
+  <div id="silence-banner" class="silence-banner" role="status" aria-live="polite"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <section id="sla-bar" class="sla-bar" aria-label="Service SLA and Uptime">
+    <div class="sla-summary" id="sla-summary">
+      <span class="muted">Loading Service SLA &amp; Uptime...</span>
+    </div>
+    <div class="sla-pills" id="sla-pills"></div>
+  </section>
+
+  <section class="grid-kpi" id="kpi-grid"></section>
+
+  <section class="card section-gap" id="custom-metrics-card" aria-label="Custom Metrics">
+    <h2>
+      <span>Custom Metrics</span>
+      <span id="custom-metrics-count" class="muted" style="font-size:0.78rem;font-weight:400;"></span>
+    </h2>
+    <div id="custom-metrics-grid" class="custom-grid">
+      <div class="empty">No plugin custom metrics active. Enable plugins under <code>plugins:</code> in <code>config.yaml</code>.</div>
+    </div>
+  </section>
+
+  <section class="card section-gap" id="forecast-card" aria-label="Capacity and Drift Forecast">
+    <h2>
+      <span>Capacity &amp; Drift Forecast</span>
+      <span id="forecast-meta" class="muted" style="font-size:0.78rem;font-weight:400;"></span>
+    </h2>
+    <div id="forecast-grid" class="forecast-grid">
+      <div class="empty">Loading forecast...</div>
+    </div>
+  </section>
+
+  <section class="card section-gap">
+    <h2>
+      <span class="chart-head-left">
+        <span id="chart-title">Resource History</span>
+        <span id="chart-resolution-badge"></span>
+        <span id="anomaly-badge-summary"></span>
+        <span class="chart-mode-group" role="group" aria-label="Chart mode">
+          <button type="button" id="chart-mode-resources" class="btn-sm btn-toggle active">Resources (CPU/Mem/Disk)</button>
+          <button type="button" id="chart-mode-io" class="btn-sm btn-toggle">Throughput (Net &amp; Disk I/O KB/s)</button>
+        </span>
+      </span>
+      <span class="legend" id="chart-legend">
+        <span><i class="dot" style="background:#38bdf8"></i>CPU</span>
+        <span><i class="dot" style="background:#a855f7"></i>Memory</span>
+        <span><i class="dot" style="background:#22c55e"></i>Disk</span>
+        <span><i class="dot" style="background:#f97316"></i>Anomaly Spike</span>
+      </span>
+    </h2>
+    <div class="chart-wrap">
+      <canvas id="history-chart" aria-label="Resource and throughput history chart"></canvas>
+      <div id="chart-tooltip" class="chart-tooltip"></div>
+    </div>
+  </section>
+
+  <section class="card section-gap">
+    <h2>
+      <span id="incidents-heading">Incidents</span>
+      <span id="incidents-count" class="muted" style="font-size:0.78rem;font-weight:400;"></span>
+    </h2>
+    <div class="toolbar">
+      <select id="incident-status-filter" aria-label="Filter incidents by status">
+        <option value="all">All Statuses</option>
+        <option value="open">Open</option>
+        <option value="acknowledged">Acknowledged</option>
+        <option value="resolved">Resolved</option>
+      </select>
+      <input id="incident-note-input" type="text" placeholder="Optional note for Ack / Resolve..." aria-label="Optional incident note" />
+    </div>
+    <div id="incidents-container" class="empty">No incidents recorded in this window.</div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <h2>
+        <span id="proc-heading">Top Processes</span>
+        <span class="muted" style="font-size:0.75rem;font-weight:400;">Click CPU% or Mem% to sort</span>
+      </h2>
+      <div class="toolbar">
+        <input id="proc-search" type="search" placeholder="Filter processes by name or PID..." aria-label="Filter top processes" />
+      </div>
+      <div id="proc-container" class="empty">Loading...</div>
+    </div>
+    <div class="card">
+      <h2 id="drives-heading">Drives &amp; Service / Probe Health</h2>
+      <div id="drives-container" class="empty">Loading...</div>
+      <div id="endpoints-container" style="margin-top: 12px;"></div>
+    </div>
+  </section>
+
+  <details id="ports-details" class="card section-gap">
+    <summary>
+      <span id="ports-heading">Listening Ports</span>
+      <span id="ports-count" class="muted" style="font-size:0.78rem;font-weight:400;">Expand to view</span>
+    </summary>
+    <div id="ports-container" class="empty">Expand to load active listening sockets.</div>
+  </details>
+
+  <section class="card section-gap" id="log-watcher-card" aria-label="Log Watcher">
+    <h2>
+      <span id="logs-heading">Log Watcher</span>
+      <span id="logs-count" class="muted" style="font-size:0.78rem;font-weight:400;"></span>
+    </h2>
+    <div id="log-watches-strip" class="watch-strip"></div>
+    <div id="logs-container" class="empty">No log pattern matches recorded yet.</div>
+  </section>
+
+  <section class="card section-gap">
+    <h2>
+      <span id="alerts-heading">Recent Alerts, Anomalies &amp; Recoveries</span>
+      <span id="alerts-count" class="muted" style="font-size:0.78rem;font-weight:400;"></span>
+    </h2>
+    <div class="toolbar">
+      <input id="alert-search" type="search" placeholder="Search host, metric, or message... (/)" aria-label="Search alerts" />
+      <select id="alert-severity" aria-label="Filter alerts by severity">
+        <option value="ALL">All Severities</option>
+        <option value="CRITICAL">CRITICAL</option>
+        <option value="WARNING">WARNING</option>
+        <option value="ANOMALY">ANOMALY</option>
+        <option value="RECOVERED">RECOVERED</option>
+      </select>
+    </div>
+    <div id="alerts-container" class="empty">No alerts recorded in this window.</div>
+  </section>
+
+  <details id="audit-details" class="card">
+    <summary>
+      <span id="audit-heading">Audit Log</span>
+      <span id="audit-count" class="muted" style="font-size:0.78rem;font-weight:400;">Expand to view</span>
+    </summary>
+    <div id="audit-container" class="empty">No audit events recorded yet.</div>
+  </details>
+
+  <div class="shortcut-hint">
+    Shortcuts: <span class="kbd">r</span> refresh &bull; <span class="kbd">/</span> search alerts &bull; <span class="kbd">t</span> toggle theme &bull; <a href="/api/openapi.json" target="_blank" rel="noopener">OpenAPI 3.0</a>
+  </div>
+</div>
+
+<dialog id="thresholds-dialog" class="modal-dialog" aria-labelledby="thresholds-dialog-title">
+  <form id="thresholds-form" method="dialog">
+    <div class="modal-header">
+      <h2 id="thresholds-dialog-title">Edit Alert Thresholds</h2>
+      <button type="button" id="thresholds-close-btn" class="btn-sm" aria-label="Close thresholds dialog">Close</button>
+    </div>
+    <p class="modal-sub">Values must satisfy <code>0 &lt; warning &lt; critical &lt;= 100</code>. Saved atomically to <code>config.yaml</code> and hot-reloaded.</p>
+    <div class="threshold-grid">
+      <label class="field-group">
+        <span>CPU Warning (%)</span>
+        <input id="thr-cpu-limit" type="number" step="0.5" min="1" max="99.5" required />
+      </label>
+      <label class="field-group">
+        <span>CPU Critical (%)</span>
+        <input id="thr-cpu-critical" type="number" step="0.5" min="1.5" max="100" required />
+      </label>
+      <label class="field-group">
+        <span>Memory Warning (%)</span>
+        <input id="thr-memory-limit" type="number" step="0.5" min="1" max="99.5" required />
+      </label>
+      <label class="field-group">
+        <span>Memory Critical (%)</span>
+        <input id="thr-memory-critical" type="number" step="0.5" min="1.5" max="100" required />
+      </label>
+      <label class="field-group">
+        <span>Disk Warning (%)</span>
+        <input id="thr-disk-limit" type="number" step="0.5" min="1" max="99.5" required />
+      </label>
+      <label class="field-group">
+        <span>Disk Critical (%)</span>
+        <input id="thr-disk-critical" type="number" step="0.5" min="1.5" max="100" required />
+      </label>
+    </div>
+    <div id="thresholds-error" class="modal-error" role="alert"></div>
+    <div class="modal-actions">
+      <button type="button" id="thresholds-cancel-btn">Cancel</button>
+      <button type="submit" id="thresholds-save-btn" class="btn-accent">Save &amp; Reload</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

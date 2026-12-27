@@ -15,31 +15,86 @@ health_check:
   url: "http://127.0.0.1:8765/v1/models"
   timeout_seconds: 5
 
-# Asynchronous alerting configuration (v4.0)
+# Asynchronous alerting configuration (v7.0)
 alerts:
   enabled: true
   # Consecutive breaching checks required before an alert fires
   consecutive_checks: 3
-  # Network timeout (seconds) for webhook delivery
+  # Per-(host, metric) cooldown (seconds) to prevent flapping webhook/email spam
+  # (escalation to CRITICAL always bypasses an earlier WARNING/ANOMALY cooldown)
+  cooldown_seconds: 300
+  # Network timeout (seconds) for webhook and SMTP delivery
   timeout_seconds: 5
-  # Send a webhook notification when a metric recovers to OK
+  # Send a notification when a metric recovers to OK
   send_recovery: true
-  # Retry count on transient webhook delivery failure
+  # Retry count on transient delivery failure
   max_retries: 2
   webhooks:
     - name: "primary"
       url: ""            # e.g. https://discord.com/api/webhooks/...
-      type: "discord"    # "discord", "telegram", "slack", or "generic"
+      type: "discord"    # "discord", "telegram", "slack", "generic", or "email"
       # chat_id: ""      # required when type is "telegram"
+      # severities: ["CRITICAL", "ANOMALY"]  # optional severity routing filter
+    # Example SMTP Email channel (set password via HEALTH_SMTP_PASSWORD env var):
+    # - name: "ops-email"
+    #   type: "email"
+    #   smtp_host: "smtp.example.com"
+    #   smtp_port: 587
+    #   starttls: true
+    #   use_ssl: false
+    #   username: "alerts@example.com"
+    #   # password_env: "HEALTH_SMTP_PASSWORD"
+    #   from_addr: "alerts@example.com"
+    #   to: ["oncall@example.com"]
+    #   severities: ["CRITICAL", "RECOVERED"]
 
-# Multi-host ingest authentication (v4.0)
+# Optional maintenance / silence windows (suppress outbound alerts while logging locally)
+silences: []
+#  - id: "maint-1"
+#    host: "*"
+#    metric: "*"
+#    starts_at: "2026-12-28 02:00:00"
+#    ends_at: "2026-12-28 04:00:00"
+#    reason: "Planned kernel patching"
+
+# Multi-host ingest authentication (v4.0-v7.0)
 # Can also be supplied via the HEALTH_API_TOKEN environment variable or --api-token.
 api_token: ""
+
+# Optional HTTP Basic Auth protecting the Web UI and APIs (v7.0)
+# Disabled by default for frictionless local runs. /healthz and /api/ingest bypass Basic Auth.
+# Password can also be supplied via the HEALTH_WEB_PASSWORD environment variable.
+web_auth:
+  enabled: false
+  username: "admin"
+  password: ""
+
+# Synthetic TCP, DNS, and TLS certificate probes (v7.0)
+probes: []
+#  - name: "Database TCP"
+#    enabled: true
+#    type: "tcp"
+#    host: "127.0.0.1"
+#    port: 5432
+#    timeout_seconds: 3
+#  - name: "Public DNS"
+#    enabled: true
+#    type: "dns"
+#    host: "example.com"
+#    timeout_seconds: 3
+#  - name: "API TLS Cert"
+#    enabled: true
+#    type: "tls"
+#    host: "example.com"
+#    port: 443
+#    warn_days: 30
+#    critical_days: 7
+#    timeout_seconds: 5
 
 # Optional central collector URL used when running with --agent
 # server_url: "http://127.0.0.1:8080"
 
-# Rolling Z-score anomaly detection (v4.0)
+# Rolling Z-score anomaly detection (v4.0/v5.0)
 anomaly:
   enabled: true
   window_size: 30
@@ -47,5 +102,72 @@ anomaly:
   min_samples: 10
   min_std_percent: 1.0
   min_std_latency_ms: 5.0
-  # Dispatch an ANOMALY webhook alert via AlertManager when a spike is detected
+  # Dispatch an ANOMALY alert via AlertManager when a spike is detected
   alert_on_anomaly: true
+
+# Opt-in safe remediation hooks for CRITICAL incidents (v5.0)
+# Disabled and dry_run: true by default; supports only allowlisted diagnostics and webhooks.
+remediation:
+  enabled: false
+  dry_run: true
+  default_cooldown_seconds: 300
+  timeout_seconds: 5
+  # Optional strict allowlist of permitted webhook URLs:
+  # allowlisted_urls:
+  #   - "https://hooks.example.com/remediate"
+  rules: []
+  #  - name: "capture-cpu-diagnostics"
+  #    enabled: true
+  #    type: "diagnostic"         # "diagnostic" or "webhook"
+  #    action: "top_processes"    # top_processes | disk_usage | memory_snapshot | network_summary | system_info
+  #    metric: "CPU"              # exact metric or wildcard (e.g. "HTTP:*", "*")
+  #    host: "*"
+  #    severity: "CRITICAL"
+  #    cooldown_seconds: 300
+  #  - name: "page-runbook-hook"
+  #    enabled: true
+  #    type: "webhook"
+  #    url: "https://hooks.example.com/remediate"
+  #    metric: "HTTP:*"
+  #    host: "*"
+  #    severity: "CRITICAL"
+  #    cooldown_seconds: 600
+
+# Opt-in custom metric plugins from plugins/ (v7.0)
+# Disabled by default; only modules explicitly listed in allowlist are loaded.
+plugins:
+  enabled: false
+  allowlist: []
+  #  - "example_process_count"
+  timeout_seconds: 5
+  directory: "plugins"
+
+# Incremental local log file watcher & regex alerting (v7.0)
+# Alerts fire when match count within window_seconds exceeds threshold_per_window (>).
+log_watches: []
+#  - name: "app-errors"
+#    enabled: true
+#    path: "server_health.log"
+#    pattern: "ERROR|CRITICAL|OutOfMemory"
+#    window_seconds: 60
+#    threshold_per_window: 3
+#    severity: "WARNING"
+#    case_insensitive: false
+
+# Scheduled executive digest reports (v7.0)
+scheduled_reports:
+  enabled: false
+  interval_hours: 24
+  format: "html"          # "html", "md", or "json"
+  output_dir: "reports"
+  keep_last: 14
+  notify: false
+
+# Optional per-client-IP sliding-window rate limits (requests per window_seconds)
+rate_limits:
+  ingest:
+    max_requests: 120
+    window_seconds: 60
+  test_alert:
+    max_requests: 10
+    window_seconds: 60

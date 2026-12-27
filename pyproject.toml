@@ -1,4 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-server-health-monitor"
+version = "7.0"
+description = "Complete Modular Observability Platform — terminal & web dashboard, synthetic probes, forecasting, custom metric plugins, log watcher, alerting, and reporting."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "psutil",
+    "PyYAML",
+    "requests",
+    "rich",
+]
+
+[project.scripts]
+server-health = "server_health:main"
+
+[tool.setuptools]
+py-modules = [
+    "server_health",
+    "telemetry",
+    "dashboard",
+    "web_dashboard",
+    "database",
+    "alerting",
+    "remediation",
+    "reporting",
+    "probes",
+    "forecasting",
+    "plugins",
+    "log_watcher",
+    "service_install",
+]
+
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-v"
 

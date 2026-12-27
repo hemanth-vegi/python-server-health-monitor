@@ -1,763 +1,542 @@
-"""Zero-dependency local Web Observability Dashboard & Collector (v4.0).
+"""Zero-dependency local Web Observability Dashboard & Collector (v7.0).
 
-Serves an interactive dark-mode web UI, real-time SSE stream, multi-host ingest
-API, Prometheus metrics endpoint, and JSON/CSV APIs using Python's built-in
-ThreadingHTTPServer (no extra packages or CDN required).
+Serves modular static frontend assets (`static/index.html`, `styles.css`, `app.js`)
+with ETag caching and strict path-traversal protection, real-time SSE streaming,
+multi-host ingest API, incident lifecycle controls, endpoint & synthetic probe
+SLA/uptime tracking, capacity & drift forecasting, custom plugin metrics, log
+watcher matches, listening ports, sanitized config & live threshold editor,
+maintenance silence windows, operator audit log, optional HTTP Basic Auth,
+executive report exports, Prometheus metrics, OpenAPI 3.0 spec, and health probe
+using Python's built-in ThreadingHTTPServer (no extra packages or CDN required).
 
 Endpoints:
-- GET  /                        -> Live web dashboard HTML
-- GET  /api/live?host=...       -> Latest snapshot + live host online/offline status
-- GET  /api/hosts               -> Live node heartbeat statuses & known DB hosts
-- GET  /api/history?hours=24    -> Historical samples + summary + anomaly markers
-- GET  /api/alerts?hours=24     -> Recent alert, anomaly & recovery events
-- GET  /api/export.csv?hours=24 -> Downloadable CSV of historical samples
-- GET  /api/stream?host=...     -> Server-Sent Events (SSE) real-time snapshot stream
-- GET  /metrics                 -> Prometheus text exposition format metrics
-- POST /api/ingest              -> Bearer-authenticated multi-host snapshot ingestion
-- POST /api/test-alert          -> Trigger a test webhook notification and report status
+- GET    /                          -> Live web dashboard HTML (static/index.html, v7.0)
+- GET    /static/<file>             -> Modular static assets with ETag/304 & traversal protection
+- GET    /healthz                   -> Collector + SQLite readiness/liveness JSON probe (bypasses Basic Auth)
+- GET    /api/live?host=...         -> Latest snapshot + live host online/offline status
+- GET    /api/hosts                 -> Live node heartbeat statuses & known DB hosts
+- GET    /api/history?hours=24      -> Historical samples (hourly rollups when hours > 48) + summary + anomalies
+- GET    /api/forecast?hours=24     -> Linear-regression disk ETA, memory drift/leak flag & CPU trend
+- GET    /api/alerts?hours=24       -> Recent alert, anomaly & recovery events
+- GET    /api/audit?limit=50        -> Recent operator & system audit log entries
+- GET    /api/logs?limit=50         -> Recent log watcher regex matches & watch statuses
+- GET    /api/ports?limit=25        -> Active listening inet sockets with PID & process name
+- GET    /api/config                -> Active configuration with all secrets strictly redacted
+- POST   /api/config/thresholds     -> Validate & atomically update warning/critical limits + hot-reload
+- GET    /api/slo?hours=24&host=... -> Per-endpoint/probe uptime %, P50/P95 latency & MTTR
+- GET    /api/incidents             -> List incidents (filterable by status/hours/host)
+- POST   /api/incidents/<id>/ack    -> Acknowledge an incident (optional {"notes": "..."})
+- POST   /api/incidents/<id>/resolve-> Resolve an incident (optional {"notes": "..."})
+- GET    /api/silences              -> List active maintenance / silence windows
+- POST   /api/silences              -> Create a silence window
+- DELETE /api/silences/<id>         -> Remove a runtime silence window
+- GET    /api/report?format=html|md|json&hours=24&host=... -> Executive Health & SLA Report
+- GET    /api/export.csv?hours=24   -> Downloadable CSV of historical samples
+- GET    /api/stream?host=...       -> Server-Sent Events (SSE) real-time snapshot stream
+- GET    /api/openapi.json          -> OpenAPI 3.0.3 JSON specification
+- GET    /metrics                   -> Prometheus text exposition format metrics
+- POST   /api/ingest                -> Bearer-authenticated multi-host snapshot ingestion (rate-limited, bypasses Basic Auth)
+- POST   /api/test-alert            -> Trigger a test notification across channels (rate-limited)
 """
+import base64
 import csv
+import hashlib
 import hmac
 import io
 import json
 import logging
+import math
+import mimetypes
 import os
+import re
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse, urlunparse
 
 import database
+import forecasting
+import reporting
 import telemetry
 
 logger = logging.getLogger("server_health.web")
 
+STATIC_DIR = Path(__file__).parent / "static"
 MAX_INGEST_BYTES = 1_048_576  # 1 MiB
 SSE_HEARTBEAT_SECONDS = 15.0
-
-DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Server Health Monitor v4.0</title>
-<style>
-  :root {
-    --bg: #0b1020; --card: #121a2f; --card-alt: #0f172a; --border: #223055;
-    --text: #e6ecff; --muted: #8ea0c8;
-    --ok: #22c55e; --warn: #eab308; --crit: #ef4444; --anom: #f97316; --accent: #38bdf8;
-    --mem: #a855f7;
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
-  .wrap { max-width: 1260px; margin: 0 auto; }
-  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
-  .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  h1 { font-size: 1.35rem; letter-spacing: 0.2px; }
-  .meta { color: var(--muted); font-size: 0.84rem; margin-top: 3px; }
-  .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  button, select, input[type="search"], a.btn {
-    background: var(--card); color: var(--text); border: 1px solid var(--border);
-    padding: 7px 11px; border-radius: 8px; font-size: 0.83rem; cursor: pointer; text-decoration: none;
-  }
-  input[type="search"] { cursor: text; min-width: 220px; }
-  button:hover, select:hover, a.btn:hover, input[type="search"]:focus { border-color: var(--accent); outline: none; }
-  button:disabled { opacity: 0.6; cursor: wait; }
-  .btn-accent { border-color: rgba(56,189,248,0.55); color: #bae6fd; }
-  .conn-pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
-    border-radius: 99px; font-size: 0.74rem; font-weight: 600; border: 1px solid var(--border);
-    background: var(--card);
-  }
-  .conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
-  .conn-sse .conn-dot { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,0.65); }
-  .conn-poll .conn-dot { background: var(--warn); }
-  .conn-err .conn-dot { background: var(--crit); }
-  .node-strip { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; align-items: center; }
-  .node-strip-label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.5px; margin-right: 2px; }
-  .node-pill {
-    display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
-    border-radius: 99px; background: var(--card); border: 1px solid var(--border);
-    font-size: 0.8rem; cursor: pointer; color: var(--text);
-  }
-  .node-pill.active { border-color: var(--accent); background: rgba(56,189,248,0.12); }
-  .node-dot { width: 8px; height: 8px; border-radius: 50%; }
-  .node-dot.online { background: var(--ok); }
-  .node-dot.stale { background: var(--crit); }
-  .node-age { color: var(--muted); font-size: 0.74rem; }
-  .toast {
-    display: none; margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
-    font-size: 0.84rem; border: 1px solid var(--border); background: var(--card);
-  }
-  .toast.show { display: block; }
-  .toast.ok { border-color: rgba(34,197,94,0.5); color: #bbf7d0; background: rgba(34,197,94,0.1); }
-  .toast.warn { border-color: rgba(234,179,8,0.5); color: #fef08a; background: rgba(234,179,8,0.1); }
-  .toast.crit { border-color: rgba(239,68,68,0.5); color: #fecaca; background: rgba(239,68,68,0.1); }
-  .grid-kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
-  .kpi-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .kpi-title { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.6px; }
-  .kpi-val { font-size: 1.7rem; font-weight: 700; margin: 6px 0 4px; }
-  .kpi-sub { color: var(--muted); font-size: 0.8rem; }
-  .bar-bg { height: 7px; background: #1e2945; border-radius: 99px; overflow: hidden; margin-top: 8px; }
-  .bar-fill { height: 100%; border-radius: 99px; transition: width 0.3s ease; }
-  .ok { color: var(--ok); } .warn { color: var(--warn); } .crit { color: var(--crit); } .anom { color: var(--anom); }
-  .bg-ok { background: var(--ok); } .bg-warn { background: var(--warn); } .bg-crit { background: var(--crit); }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; margin-bottom: 16px; }
-  .card h2 { font-size: 0.95rem; margin-bottom: 10px; color: #c7d6ff; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .chart-wrap { position: relative; width: 100%; }
-  canvas { width: 100%; height: 240px; display: block; cursor: crosshair; }
-  .chart-tooltip {
-    position: absolute; pointer-events: none; display: none; z-index: 20;
-    background: rgba(11,16,32,0.96); border: 1px solid #355084; border-radius: 9px;
-    padding: 9px 11px; font-size: 0.78rem; line-height: 1.5; min-width: 175px;
-    box-shadow: 0 10px 28px rgba(0,0,0,0.45);
-  }
-  .tt-ts { color: #dbeafe; font-weight: 600; margin-bottom: 4px; border-bottom: 1px solid #1e2b4d; padding-bottom: 3px; }
-  .tt-row { display: flex; justify-content: space-between; gap: 14px; }
-  .tt-anom { margin-top: 5px; color: #fdba74; font-weight: 600; font-size: 0.74rem; }
-  .legend { display: flex; gap: 12px; font-size: 0.79rem; color: var(--muted); align-items: center; flex-wrap: wrap; }
-  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
-  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
-  .table-scroll { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
-  th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid #1b2644; vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; user-select: none; white-space: nowrap; }
-  th.sortable { cursor: pointer; }
-  th.sortable:hover { color: var(--text); }
-  th.sortable[aria-sort="ascending"]::after { content: " ▲"; color: var(--accent); }
-  th.sortable[aria-sort="descending"]::after { content: " ▼"; color: var(--accent); }
-  .badge { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 0.71rem; font-weight: 700; white-space: nowrap; }
-  .b-ok { background: rgba(34,197,94,0.16); color: var(--ok); }
-  .b-warn { background: rgba(234,179,8,0.16); color: var(--warn); }
-  .b-crit { background: rgba(239,68,68,0.16); color: var(--crit); }
-  .b-anom { background: rgba(249,115,22,0.18); color: #fb923c; border: 1px solid rgba(249,115,22,0.45); }
-  .empty { color: var(--muted); font-size: 0.85rem; padding: 8px 0; }
-  .muted { color: var(--muted); }
-  @media (max-width: 640px) {
-    body { padding: 12px; }
-    .grid-2 { grid-template-columns: 1fr; }
-    input[type="search"] { min-width: 150px; flex: 1; }
-  }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <div>
-      <div class="title-row">
-        <h1>Server Health Monitor <span style="color:var(--accent)">v4.0</span></h1>
-        <span id="conn-pill" class="conn-pill"><span class="conn-dot"></span><span id="conn-text">Connecting...</span></span>
-      </div>
-      <div class="meta" id="sys-meta">Loading host info...</div>
-    </div>
-    <div class="controls">
-      <select id="host-select" aria-label="Select host">
-        <option value="all">All Hosts</option>
-      </select>
-      <select id="hours-select" aria-label="Select time range">
-        <option value="1">Last 1h</option>
-        <option value="6">Last 6h</option>
-        <option value="24" selected>Last 24h</option>
-        <option value="168">Last 7d</option>
-      </select>
-      <button id="test-webhook-btn" class="btn-accent" type="button">Test Webhook</button>
-      <a class="btn" id="csv-link" href="/api/export.csv?hours=24">Export CSV</a>
-      <button id="refresh-btn" type="button">Refresh</button>
-    </div>
-  </header>
-
-  <div id="node-strip" class="node-strip"></div>
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
-
-  <section class="grid-kpi" id="kpi-grid"></section>
-
-  <section class="card" style="margin-bottom: 16px;">
-    <h2>
-      <span>Resource History <span id="anomaly-badge-summary"></span></span>
-      <span class="legend">
-        <span><i class="dot" style="background:#38bdf8"></i>CPU</span>
-        <span><i class="dot" style="background:#a855f7"></i>Memory</span>
-        <span><i class="dot" style="background:#22c55e"></i>Disk</span>
-        <span><i class="dot" style="background:#f97316"></i>Anomaly Spike</span>
-      </span>
-    </h2>
-    <div class="chart-wrap">
-      <canvas id="history-chart" aria-label="Resource history chart"></canvas>
-      <div id="chart-tooltip" class="chart-tooltip"></div>
-    </div>
-  </section>
-
-  <section class="grid-2">
-    <div class="card">
-      <h2>
-        <span>Top Processes</span>
-        <span class="muted" style="font-size:0.75rem;font-weight:400;">Click CPU% or Mem% to sort</span>
-      </h2>
-      <div id="proc-container" class="empty">Loading...</div>
-    </div>
-    <div class="card">
-      <h2>Drives &amp; Service Health</h2>
-      <div id="drives-container" class="empty">Loading...</div>
-      <div id="endpoints-container" style="margin-top: 12px;"></div>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>
-      <span>Recent Alerts, Anomalies &amp; Recoveries</span>
-      <span id="alerts-count" class="muted" style="font-size:0.78rem;font-weight:400;"></span>
-    </h2>
-    <div class="toolbar">
-      <input id="alert-search" type="search" placeholder="Search host, metric, or message..." aria-label="Search alerts" />
-      <select id="alert-severity" aria-label="Filter alerts by severity">
-        <option value="ALL">All Severities</option>
-        <option value="CRITICAL">CRITICAL</option>
-        <option value="WARNING">WARNING</option>
-        <option value="ANOMALY">ANOMALY</option>
-        <option value="RECOVERED">RECOVERED</option>
-      </select>
-    </div>
-    <div id="alerts-container" class="empty">No alerts recorded in this window.</div>
-  </section>
-</div>
-
-<script>
-const hostSel = document.getElementById('host-select');
-const hoursSel = document.getElementById('hours-select');
-const csvLink = document.getElementById('csv-link');
-const testWebhookBtn = document.getElementById('test-webhook-btn');
-const toastEl = document.getElementById('toast');
-const alertSearchEl = document.getElementById('alert-search');
-const alertSevEl = document.getElementById('alert-severity');
-const chartCanvas = document.getElementById('history-chart');
-const chartTooltip = document.getElementById('chart-tooltip');
-
-let selectedHost = 'all';
-let eventSource = null;
-let pollTimer = null;
-let currentProcesses = [];
-let procSort = { key: 'memory_percent', dir: 'desc' };
-let currentAlerts = [];
-let chartState = { rows: [], anomaliesByIndex: new Map(), pad: { t: 14, r: 14, b: 26, l: 40 }, hoverIdx: -1 };
-let lastHistorySync = 0;
-
-function esc(value) {
-  return String(value ?? '').replace(/[&<>"']/g, ch => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[ch]));
+DEFAULT_RATE_LIMITS = {
+    "ingest": {"max_requests": 120, "window_seconds": 60},
+    "test_alert": {"max_requests": 10, "window_seconds": 60},
 }
 
-function sevClass(val, warn, crit) {
-  if (val >= crit) return 'crit';
-  if (val >= warn) return 'warn';
-  return 'ok';
+_MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".ico": "image/x-icon",
+    ".txt": "text/plain; charset=utf-8",
 }
 
-function setConnStatus(mode, label) {
-  const pill = document.getElementById('conn-pill');
-  pill.className = 'conn-pill ' + mode;
-  document.getElementById('conn-text').textContent = label;
+_SECRET_KEYS = {
+    "api_token",
+    "password",
+    "smtp_password",
+    "secret",
+    "token",
+    "api_key",
+    "auth_token",
+    "access_token",
+    "client_secret",
 }
 
-function showToast(kind, message) {
-  toastEl.className = 'toast show ' + kind;
-  toastEl.textContent = message;
-}
+_INCIDENT_ACTION_RE = re.compile(r"^/api/incidents/(\d+)/(ack|resolve)$")
+_SILENCE_DELETE_RE = re.compile(r"^/api/silences/([^/]+)$")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
-function formatAge(seconds) {
-  const s = Math.max(0, Math.round(seconds || 0));
-  if (s < 60) return s + 's ago';
-  if (s < 3600) return Math.floor(s / 60) + 'm ago';
-  return Math.floor(s / 3600) + 'h ago';
-}
 
-function updateHostControls(hostsStatus, knownHosts) {
-  const names = new Set(['all']);
-  (hostsStatus || []).forEach(h => { if (h.host) names.add(h.host); });
-  (knownHosts || []).forEach(n => { if (n) names.add(n); });
-  if (selectedHost !== 'all') names.add(selectedHost);
+def load_dashboard_html(static_dir=STATIC_DIR):
+    """Load `static/index.html` for serving GET / and backward-compatible imports."""
+    index_path = Path(static_dir) / "index.html"
+    return index_path.read_text(encoding="utf-8")
 
-  const sorted = ['all', ...Array.from(names).filter(n => n !== 'all').sort()];
-  const existing = Array.from(hostSel.options).map(o => o.value);
-  if (sorted.length !== existing.length || sorted.some((v, i) => v !== existing[i])) {
-    hostSel.innerHTML = sorted.map(n =>
-      `<option value="${esc(n)}">${n === 'all' ? 'All Hosts' : esc(n)}</option>`
-    ).join('');
-  }
-  hostSel.value = selectedHost;
 
-  const strip = document.getElementById('node-strip');
-  if (!hostsStatus || !hostsStatus.length) {
-    strip.innerHTML = '<span class="node-strip-label">Nodes</span><span class="muted" style="font-size:0.8rem;">Waiting for host heartbeats...</span>';
-    return;
-  }
-  strip.innerHTML = '<span class="node-strip-label">Nodes</span>' + hostsStatus.map(h => {
-    const active = selectedHost === h.host ? ' active' : '';
-    const dotCls = h.online ? 'online' : 'stale';
-    const statusTxt = h.online ? 'ONLINE' : 'STALE';
-    return `<button type="button" class="node-pill${active}" data-host="${esc(h.host)}" title="Last seen: ${esc(h.last_seen || '')} (${statusTxt})">
-      <span class="node-dot ${dotCls}"></span>
-      <span>${esc(h.host)}</span>
-      <span class="node-age">${statusTxt} • ${formatAge(h.seconds_since_heartbeat)}</span>
-    </button>`;
-  }).join('');
+DASHBOARD_HTML = load_dashboard_html()
 
-  strip.querySelectorAll('.node-pill').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.host;
-      selectedHost = selectedHost === target ? 'all' : target;
-      hostSel.value = selectedHost;
-      onHostChanged();
-    });
-  });
-}
 
-function renderKPIs(live) {
-  const grid = document.getElementById('kpi-grid');
-  const activeAnomalies = new Map();
-  (live.anomalies || []).forEach(a => activeAnomalies.set(a.metric, a));
+def _safe_filename_part(value):
+    cleaned = _SAFE_FILENAME_RE.sub("_", str(value or "").strip()).strip("._-")
+    return cleaned or "host"
 
-  const cards = (live.metrics || []).map(m => {
-    const sc = sevClass(m.usage, m.warning, m.critical);
-    const anom = activeAnomalies.get(m.name);
-    const anomBadge = anom ? `<span class="badge b-anom" title="${esc(anom.message)}">SPIKE z=${Number(anom.z_score).toFixed(1)}</span>` : '';
-    return `<div class="card">
-      <div class="kpi-head"><div class="kpi-title">${esc(m.name)}</div>${anomBadge}</div>
-      <div class="kpi-val ${sc}">${Number(m.usage).toFixed(1)}%</div>
-      <div class="kpi-sub">${esc(m.detail || '')} (warn ${esc(m.warning)}% / crit ${esc(m.critical)}%)</div>
-      <div class="bar-bg"><div class="bar-fill bg-${sc}" style="width:${Math.min(100, Math.max(0, Number(m.usage)))}%"></div></div>
-    </div>`;
-  });
 
-  if (live.io_rates) {
-    const io = live.io_rates;
-    cards.push(`<div class="card">
-      <div class="kpi-title">Network &amp; Disk I/O</div>
-      <div class="kpi-val" style="font-size:1.12rem;line-height:1.45;">
-        Net: &#8593; ${Number(io.net_sent_kbps || 0).toFixed(1)} / &#8595; ${Number(io.net_recv_kbps || 0).toFixed(1)} KB/s<br/>
-        Disk: R ${Number(io.disk_read_kbps || 0).toFixed(1)} / W ${Number(io.disk_write_kbps || 0).toFixed(1)} KB/s
-      </div>
-      <div class="kpi-sub">${esc(live.host || '')} • Updated ${esc(live.timestamp || '')}</div>
-    </div>`);
-  }
-  grid.innerHTML = cards.join('') || '<div class="card"><div class="empty">No live metrics available for this selection.</div></div>';
-}
+def _mask_url(url_value):
+    """Mask webhook/secret URL paths and queries while keeping scheme and host."""
+    raw = str(url_value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return "***"
+    if not parsed.scheme or not parsed.netloc:
+        return "***"
+    host_part = parsed.netloc
+    if "@" in host_part:
+        host_part = "***@" + host_part.rsplit("@", 1)[1]
+    return urlunparse((parsed.scheme, host_part, "/***", "", "", ""))
 
-function renderProcesses(procs) {
-  currentProcesses = Array.isArray(procs) ? [...procs] : [];
-  const el = document.getElementById('proc-container');
-  if (!currentProcesses.length) {
-    el.innerHTML = '<div class="empty">No process data.</div>';
-    return;
-  }
-  const sorted = [...currentProcesses].sort((a, b) => {
-    const av = Number(a[procSort.key] || 0);
-    const bv = Number(b[procSort.key] || 0);
-    return procSort.dir === 'asc' ? av - bv : bv - av;
-  });
 
-  const cpuAria = procSort.key === 'cpu_percent' ? (procSort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
-  const memAria = procSort.key === 'memory_percent' ? (procSort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+def _mask_url_userinfo(url_value):
+    raw = str(url_value or "").strip()
+    if not raw or "@" not in raw:
+        return raw
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return "***"
+    if "@" in parsed.netloc:
+        masked_netloc = "***@" + parsed.netloc.rsplit("@", 1)[1]
+        return urlunparse((parsed.scheme, masked_netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+    return raw
 
-  el.innerHTML = `<div class="table-scroll"><table><thead><tr>
-    <th>PID</th>
-    <th>Process</th>
-    <th class="sortable" data-sort="cpu_percent" aria-sort="${cpuAria}" tabindex="0">CPU %</th>
-    <th class="sortable" data-sort="memory_percent" aria-sort="${memAria}" tabindex="0">Mem %</th>
-  </tr></thead><tbody>` +
-    sorted.map(p => `<tr>
-      <td>${esc(p.pid)}</td>
-      <td>${esc(p.name)}</td>
-      <td>${Number(p.cpu_percent || 0).toFixed(1)}%</td>
-      <td>${Number(p.memory_percent || 0).toFixed(1)}%</td>
-    </tr>`).join('') +
-    `</tbody></table></div>`;
 
-  el.querySelectorAll('th.sortable').forEach(th => {
-    const toggle = () => {
-      const key = th.dataset.sort;
-      if (procSort.key === key) {
-        procSort.dir = procSort.dir === 'desc' ? 'asc' : 'desc';
-      } else {
-        procSort.key = key;
-        procSort.dir = 'desc';
-      }
-      renderProcesses(currentProcesses);
-    };
-    th.addEventListener('click', toggle);
-    th.addEventListener('keydown', e => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
-    });
-  });
-}
+def _sanitize_value(value, key=None, mask_urls=False):
+    lower_key = str(key or "").lower()
+    if lower_key in _SECRET_KEYS:
+        return "***" if value not in (None, "") else ""
+    if mask_urls and lower_key == "url" and isinstance(value, str):
+        return _mask_url(value)
+    if lower_key == "allowlisted_urls" and isinstance(value, list):
+        return [_mask_url(item) if isinstance(item, str) else item for item in value]
+    if lower_key == "server_url" and isinstance(value, str):
+        return _mask_url_userinfo(value)
+    if isinstance(value, dict):
+        child_mask_urls = mask_urls or lower_key in ("webhooks", "rules")
+        return {k: _sanitize_value(v, key=k, mask_urls=child_mask_urls) for k, v in value.items()}
+    if isinstance(value, list):
+        child_mask_urls = mask_urls or lower_key in ("webhooks", "rules")
+        return [_sanitize_value(item, mask_urls=child_mask_urls) for item in value]
+    return value
 
-function renderDrivesAndEndpoints(disks, endpoints, anomalies) {
-  const anomMap = new Map();
-  (anomalies || []).forEach(a => anomMap.set(a.metric, a));
 
-  const dEl = document.getElementById('drives-container');
-  if (disks && disks.length) {
-    dEl.innerHTML = `<div class="table-scroll"><table><thead><tr><th>Mount</th><th>Used / Total</th><th>Usage</th></tr></thead><tbody>` +
-      disks.map(d => {
-        const sc = sevClass(d.usage, d.warning, d.critical);
-        return `<tr><td>${esc(d.mountpoint)} (${esc(d.fstype)})</td><td>${esc(d.used_gb)} / ${esc(d.total_gb)} GB</td><td class="${sc}">${Number(d.usage).toFixed(1)}%</td></tr>`;
-      }).join('') + `</tbody></table></div>`;
-  } else {
-    dEl.innerHTML = '<div class="empty">No drive details reported.</div>';
-  }
+def sanitize_config(config):
+    """Return a deep copy of `config` with all secrets and webhook URLs redacted."""
+    if not isinstance(config, dict):
+        return {}
+    return _sanitize_value(config)
 
-  const eEl = document.getElementById('endpoints-container');
-  if (endpoints && endpoints.length) {
-    eEl.innerHTML = `<div class="table-scroll"><table><thead><tr><th>Service</th><th>Latency</th><th>Status</th></tr></thead><tbody>` +
-      endpoints.map(ep => {
-        const badge = ep.ok ? `<span class="badge b-ok">UP (${esc(ep.status_code)})</span>` : `<span class="badge b-crit">DOWN (${esc(ep.error || ep.status_code)})</span>`;
-        const lat = ep.latency_ms != null ? `${Math.round(ep.latency_ms)} ms` : '-';
-        const latAnom = anomMap.get('Latency:' + ep.name);
-        const latBadge = latAnom ? ` <span class="badge b-anom" title="${esc(latAnom.message)}">z=${Number(latAnom.z_score).toFixed(1)}</span>` : '';
-        return `<tr><td title="${esc(ep.url)}">${esc(ep.name)}</td><td>${esc(lat)}${latBadge}</td><td>${badge}</td></tr>`;
-      }).join('') + `</tbody></table></div>`;
-  } else {
-    eEl.innerHTML = '';
-  }
-}
 
-function renderAlertsTable() {
-  const el = document.getElementById('alerts-container');
-  const countEl = document.getElementById('alerts-count');
-  const query = (alertSearchEl.value || '').trim().toLowerCase();
-  const sevFilter = alertSevEl.value || 'ALL';
+def _etag_for_bytes(data):
+    return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
 
-  const filtered = currentAlerts.filter(a => {
-    if (sevFilter !== 'ALL' && String(a.severity || '').toUpperCase() !== sevFilter) return false;
-    if (!query) return true;
-    const hay = `${a.host || ''} ${a.metric || ''} ${a.severity || ''} ${a.message || ''} ${a.timestamp || ''}`.toLowerCase();
-    return hay.includes(query);
-  });
 
-  countEl.textContent = `${filtered.length} of ${currentAlerts.length} shown`;
+def _etag_matches(if_none_match_header, current_etag):
+    if not if_none_match_header:
+        return False
+    target = current_etag.strip()
+    if target.startswith("W/"):
+        target = target[2:].strip()
+    for part in str(if_none_match_header).split(","):
+        tag = part.strip()
+        if not tag:
+            continue
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == target:
+            return True
+    return False
 
-  if (!filtered.length) {
-    el.innerHTML = '<div class="empty">No matching alerts in this window.</div>';
-    return;
-  }
 
-  el.innerHTML = `<div class="table-scroll"><table><thead><tr><th>Time</th><th>Host</th><th>Severity</th><th>Metric</th><th>Message</th></tr></thead><tbody>` +
-    filtered.map(a => {
-      const sev = String(a.severity || '').toUpperCase();
-      const b = sev === 'CRITICAL' ? 'b-crit' : (sev === 'WARNING' ? 'b-warn' : (sev === 'ANOMALY' ? 'b-anom' : 'b-ok'));
-      return `<tr>
-        <td>${esc(a.timestamp)}</td>
-        <td>${esc(a.host || '-')}</td>
-        <td><span class="badge ${b}">${esc(sev)}</span></td>
-        <td>${esc(a.metric)}</td>
-        <td>${esc(a.message)}</td>
-      </tr>`;
-    }).join('') + `</tbody></table></div>`;
-}
+def _resolve_static_asset(raw_subpath, static_dir=STATIC_DIR):
+    """Safely resolve `/static/<file>` preventing path traversal.
 
-function setHistoryData(rows, anomalies) {
-  const map = new Map();
-  (anomalies || []).forEach(a => {
-    const list = map.get(a.index) || [];
-    list.push(a);
-    map.set(a.index, list);
-  });
-  chartState.rows = rows || [];
-  chartState.anomaliesByIndex = map;
+    Returns `(path_or_none, status_code_or_none)`.
+    """
+    if raw_subpath is None:
+        return None, 404
 
-  const badgeEl = document.getElementById('anomaly-badge-summary');
-  const count = (anomalies || []).length;
-  badgeEl.innerHTML = count > 0
-    ? `<span class="badge b-anom" style="margin-left:8px;">${count} spike${count === 1 ? '' : 's'} detected</span>`
-    : '';
+    decoded = raw_subpath
+    for _ in range(3):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
 
-  drawChart();
-}
+    for candidate_str in (raw_subpath, decoded):
+        if "\x00" in candidate_str or "\\" in candidate_str:
+            return None, 403
+        if candidate_str.startswith("/") or _WINDOWS_DRIVE_RE.match(candidate_str):
+            return None, 403
+        parts = candidate_str.split("/")
+        if ".." in parts:
+            return None, 403
 
-function drawChart() {
-  const rows = chartState.rows;
-  const pad = chartState.pad;
-  const dpr = window.devicePixelRatio || 1;
-  const rect = chartCanvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
+    cleaned = decoded.strip("/")
+    if not cleaned:
+        return None, 404
 
-  chartCanvas.width = rect.width * dpr;
-  chartCanvas.height = rect.height * dpr;
-  const ctx = chartCanvas.getContext('2d');
-  ctx.scale(dpr, dpr);
-  const w = rect.width, h = rect.height;
-  ctx.clearRect(0, 0, w, h);
+    root = Path(static_dir).resolve()
+    target = (root / cleaned).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None, 403
 
-  const cw = w - pad.l - pad.r, ch = h - pad.t - pad.b;
+    if not target.is_file():
+        return None, 404
+    return target, None
 
-  ctx.strokeStyle = '#1e2b4d';
-  ctx.fillStyle = '#8ea0c8';
-  ctx.font = '11px system-ui';
-  [0, 25, 50, 75, 100].forEach(pct => {
-    const y = pad.t + ch - (pct / 100) * ch;
-    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
-    ctx.fillText(pct + '%', 4, y + 4);
-  });
 
-  if (!rows || rows.length < 2) {
-    ctx.fillText('Waiting for more samples...', pad.l + 12, pad.t + ch / 2);
-    return;
-  }
+def _guess_mime_type(file_path):
+    ext = Path(file_path).suffix.lower()
+    if ext in _MIME_TYPES:
+        return _MIME_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(str(file_path))
+    return guessed or "application/octet-stream"
 
-  const xFor = i => pad.l + (i / (rows.length - 1)) * cw;
-  const yFor = val => pad.t + ch - (Math.min(100, Math.max(0, Number(val || 0))) / 100) * ch;
 
-  const series = [
-    { key: 'cpu', color: '#38bdf8' },
-    { key: 'memory', color: '#a855f7' },
-    { key: 'disk', color: '#22c55e' },
-  ];
-  series.forEach(s => {
-    ctx.beginPath();
-    ctx.strokeStyle = s.color;
-    ctx.lineWidth = 2;
-    rows.forEach((r, i) => {
-      const x = xFor(i);
-      const y = yFor(r[s.key]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-  });
+class RateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by (bucket, client_ip)."""
 
-  // Draw anomaly spike markers
-  chartState.anomaliesByIndex.forEach((list, idx) => {
-    if (idx < 0 || idx >= rows.length) return;
-    const x = xFor(idx);
-    list.forEach(a => {
-      const val = rows[idx][a.series || 'cpu'];
-      const y = yFor(val);
-      ctx.beginPath();
-      ctx.fillStyle = '#f97316';
-      ctx.strokeStyle = '#0b1020';
-      ctx.lineWidth = 1.5;
-      ctx.arc(x, y, 5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    });
-  });
+    def __init__(self, limits=None, clock=None):
+        self._lock = threading.Lock()
+        self._clock = clock or time.monotonic
+        self._hits = {}
+        self._checks = 0
+        self.limits = {}
+        for name, cfg in DEFAULT_RATE_LIMITS.items():
+            self.limits[name] = dict(cfg)
+        if isinstance(limits, dict):
+            for name, cfg in limits.items():
+                if isinstance(cfg, dict):
+                    self.limits[name] = {
+                        "max_requests": int(cfg.get("max_requests", 0)),
+                        "window_seconds": float(cfg.get("window_seconds", 60)),
+                    }
 
-  // Draw hover crosshair and active dots
-  const hi = chartState.hoverIdx;
-  if (hi >= 0 && hi < rows.length) {
-    const hx = xFor(hi);
-    ctx.save();
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = 'rgba(148,163,184,0.65)';
-    ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ch); ctx.stroke();
-    ctx.restore();
+    def allow(self, bucket, key):
+        cfg = self.limits.get(bucket)
+        if not cfg:
+            return True, 0
+        max_req = int(cfg.get("max_requests", 0))
+        window = float(cfg.get("window_seconds", 0))
+        if max_req <= 0 or window <= 0:
+            return True, 0
 
-    series.forEach(s => {
-      const hy = yFor(rows[hi][s.key]);
-      ctx.beginPath();
-      ctx.fillStyle = s.color;
-      ctx.strokeStyle = '#0b1020';
-      ctx.lineWidth = 1.5;
-      ctx.arc(hx, hy, 4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    });
-  }
+        now = float(self._clock())
+        cutoff = now - window
+        full_key = (bucket, str(key or "unknown"))
 
-  ctx.fillStyle = '#8ea0c8';
-  ctx.fillText((rows[0].timestamp || '').slice(5, 16), pad.l, h - 6);
-  const lastLbl = (rows[rows.length - 1].timestamp || '').slice(5, 16);
-  ctx.fillText(lastLbl, w - pad.r - ctx.measureText(lastLbl).width, h - 6);
-}
+        with self._lock:
+            self._checks += 1
+            if self._checks % 256 == 0:
+                stale_keys = []
+                for k, dq in self._hits.items():
+                    k_win = float((self.limits.get(k[0]) or {}).get("window_seconds", window))
+                    k_cut = now - k_win
+                    while dq and dq[0] <= k_cut:
+                        dq.popleft()
+                    if not dq:
+                        stale_keys.append(k)
+                for k in stale_keys:
+                    del self._hits[k]
 
-function handleChartPointer(clientX) {
-  const rows = chartState.rows;
-  if (!rows || rows.length < 2) {
-    chartTooltip.style.display = 'none';
-    return;
-  }
-  const rect = chartCanvas.getBoundingClientRect();
-  const pad = chartState.pad;
-  const cw = rect.width - pad.l - pad.r;
-  const relX = clientX - rect.left - pad.l;
-  const ratio = Math.max(0, Math.min(1, relX / Math.max(1, cw)));
-  const idx = Math.round(ratio * (rows.length - 1));
-  if (idx !== chartState.hoverIdx) {
-    chartState.hoverIdx = idx;
-    drawChart();
-  }
-  const row = rows[idx];
-  const anoms = chartState.anomaliesByIndex.get(idx) || [];
-  const hostLine = selectedHost === 'all' && row.host ? ` <span class="muted">(${esc(row.host)})</span>` : '';
-  const anomHtml = anoms.map(a =>
-    `<div class="tt-anom">&#9888; ${esc(a.metric)} spike (z=${Number(a.z_score).toFixed(2)})</div>`
-  ).join('');
+            dq = self._hits.get(full_key)
+            if dq is None:
+                dq = deque()
+                self._hits[full_key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
 
-  chartTooltip.innerHTML =
-    `<div class="tt-ts">${esc(row.timestamp)}${hostLine}</div>` +
-    `<div class="tt-row"><span style="color:#38bdf8">CPU</span><strong>${Number(row.cpu).toFixed(1)}%</strong></div>` +
-    `<div class="tt-row"><span style="color:#a855f7">Memory</span><strong>${Number(row.memory).toFixed(1)}%</strong></div>` +
-    `<div class="tt-row"><span style="color:#22c55e">Disk</span><strong>${Number(row.disk).toFixed(1)}%</strong></div>` +
-    anomHtml;
-  chartTooltip.style.display = 'block';
+            if len(dq) >= max_req:
+                retry_after = max(1, int(math.ceil((dq[0] + window) - now)))
+                return False, retry_after
 
-  const ttRect = chartTooltip.getBoundingClientRect();
-  const pointX = pad.l + (idx / (rows.length - 1)) * cw;
-  let left = pointX + 14;
-  if (left + ttRect.width > rect.width - 6) {
-    left = Math.max(6, pointX - ttRect.width - 14);
-  }
-  chartTooltip.style.left = left + 'px';
-  chartTooltip.style.top = '18px';
-}
+            dq.append(now)
+            return True, 0
 
-chartCanvas.addEventListener('mousemove', e => handleChartPointer(e.clientX));
-chartCanvas.addEventListener('touchmove', e => {
-  if (e.touches && e.touches[0]) handleChartPointer(e.touches[0].clientX);
-}, { passive: true });
-chartCanvas.addEventListener('mouseleave', () => {
-  chartState.hoverIdx = -1;
-  chartTooltip.style.display = 'none';
-  drawChart();
-});
-window.addEventListener('resize', drawChart);
 
-function applyLiveSnapshot(live) {
-  if (live.system) {
-    const scopeTxt = selectedHost === 'all' ? 'All Hosts view' : `Host: ${selectedHost}`;
-    document.getElementById('sys-meta').textContent =
-      `${live.system.hostname || live.host || ''} • ${live.system.os || ''} • ${live.system.cpu_cores || '?'} cores • Uptime ${live.system.uptime || '-'} • ${scopeTxt}`;
-  } else if (selectedHost !== 'all') {
-    document.getElementById('sys-meta').textContent = `Host: ${selectedHost} (awaiting heartbeat)`;
-  }
-  updateHostControls(live.hosts || [], live.known_hosts || []);
-  renderKPIs(live);
-  renderProcesses(live.processes);
-  renderDrivesAndEndpoints(live.disks, live.endpoints, live.anomalies || []);
-}
-
-async function fetchHistoryAndAlerts() {
-  const hours = hoursSel.value;
-  const hostQ = `&host=${encodeURIComponent(selectedHost)}`;
-  csvLink.href = `/api/export.csv?hours=${encodeURIComponent(hours)}${hostQ}`;
-  try {
-    const [histRes, alertsRes] = await Promise.all([
-      fetch(`/api/history?hours=${encodeURIComponent(hours)}${hostQ}`),
-      fetch(`/api/alerts?hours=${encodeURIComponent(hours)}${hostQ}`)
-    ]);
-    const hist = await histRes.json();
-    const alerts = await alertsRes.json();
-    setHistoryData(hist.samples || [], hist.anomalies || []);
-    currentAlerts = alerts.alerts || [];
-    renderAlertsTable();
-    lastHistorySync = Date.now();
-  } catch (err) {
-    console.error('History/alerts refresh error:', err);
-  }
-}
-
-async function refreshAll() {
-  const hostQ = `?host=${encodeURIComponent(selectedHost)}`;
-  try {
-    const liveRes = await fetch(`/api/live${hostQ}`);
-    const live = await liveRes.json();
-    applyLiveSnapshot(live);
-  } catch (err) {
-    console.error('Live refresh error:', err);
-  }
-  await fetchHistoryAndAlerts();
-}
-
-function stopPollingFallback() {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-  }
-}
-
-function startPollingFallback() {
-  if (pollTimer !== null) return;
-  setConnStatus('conn-poll', 'Polling fallback');
-  pollTimer = setInterval(refreshAll, 3000);
-}
-
-function connectStream() {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
-  if (typeof EventSource === 'undefined') {
-    startPollingFallback();
-    return;
-  }
-  const url = `/api/stream?host=${encodeURIComponent(selectedHost)}`;
-  eventSource = new EventSource(url);
-  eventSource.onopen = () => {
-    stopPollingFallback();
-    setConnStatus('conn-sse', 'Live (SSE)');
-  };
-  eventSource.addEventListener('snapshot', e => {
-    try {
-      const payload = JSON.parse(e.data);
-      applyLiveSnapshot(payload);
-      if (Date.now() - lastHistorySync > 2000) {
-        fetchHistoryAndAlerts();
-      }
-    } catch (err) {
-      console.error('SSE payload parse error:', err);
+def build_openapi_spec():
+    """Return a valid OpenAPI 3.0.3 specification covering all REST endpoints."""
+    json_ok = {"description": "Successful JSON response", "content": {"application/json": {"schema": {"type": "object"}}}}
+    auth_err = {"description": "Unauthorized"}
+    bad_req = {"description": "Invalid request payload or parameters"}
+    hours_param = {
+        "name": "hours",
+        "in": "query",
+        "required": False,
+        "schema": {"type": "integer", "minimum": 1, "maximum": 720, "default": 24},
     }
-  });
-  eventSource.onerror = () => {
-    startPollingFallback();
-  };
-}
-
-function onHostChanged() {
-  selectedHost = hostSel.value || 'all';
-  refreshAll();
-  connectStream();
-}
-
-hostSel.addEventListener('change', onHostChanged);
-hoursSel.addEventListener('change', fetchHistoryAndAlerts);
-document.getElementById('refresh-btn').addEventListener('click', refreshAll);
-alertSearchEl.addEventListener('input', renderAlertsTable);
-alertSevEl.addEventListener('change', renderAlertsTable);
-
-testWebhookBtn.addEventListener('click', async () => {
-  testWebhookBtn.disabled = true;
-  testWebhookBtn.textContent = 'Sending...';
-  try {
-    const res = await fetch('/api/test-alert', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ host: selectedHost === 'all' ? null : selectedHost })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      showToast('ok', `Webhook test succeeded: ${data.message}`);
-    } else if (data.partial) {
-      showToast('warn', `Webhook test partial: ${data.message}`);
-    } else {
-      const detail = (data.results || []).filter(r => !r.ok).map(r => `${r.name}: ${r.error}`).join('; ');
-      showToast(data.configured ? 'crit' : 'warn', `Webhook test failed: ${data.message}${detail ? ' (' + detail + ')' : ''}`);
+    host_param = {
+        "name": "host",
+        "in": "query",
+        "required": False,
+        "schema": {"type": "string", "default": "all"},
     }
-  } catch (err) {
-    showToast('crit', `Webhook test request error: ${err.message}`);
-  } finally {
-    testWebhookBtn.disabled = false;
-    testWebhookBtn.textContent = 'Test Webhook';
-  }
-});
-
-refreshAll();
-connectStream();
-</script>
-</body>
-</html>
-"""
+    return {
+        "openapi": "3.0.3",
+        "info": {
+            "title": "Python Server Health Monitor API",
+            "version": "7.0",
+            "description": "Complete Modular Observability Platform REST API for telemetry, SLAs, incidents, plugins, log watching, config editing, and reporting.",
+        },
+        "servers": [{"url": "/"}],
+        "components": {
+            "securitySchemes": {
+                "BearerAuth": {"type": "http", "scheme": "bearer"},
+                "BasicAuth": {"type": "http", "scheme": "basic"},
+            }
+        },
+        "paths": {
+            "/healthz": {
+                "get": {
+                    "summary": "Liveness and SQLite readiness probe (bypasses Basic Auth)",
+                    "responses": {"200": json_ok, "503": {"description": "Database degraded"}},
+                }
+            },
+            "/metrics": {
+                "get": {
+                    "summary": "Prometheus text exposition format metrics",
+                    "responses": {"200": {"description": "Prometheus metrics", "content": {"text/plain": {"schema": {"type": "string"}}}}},
+                }
+            },
+            "/api/live": {
+                "get": {
+                    "summary": "Latest live telemetry snapshot and host heartbeat statuses",
+                    "parameters": [host_param],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/hosts": {
+                "get": {
+                    "summary": "Live node heartbeat statuses and known database hosts",
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/history": {
+                "get": {
+                    "summary": "Historical metric samples (hourly rollups when hours > 48), summary, and anomaly markers",
+                    "parameters": [hours_param, host_param],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/alerts": {
+                "get": {
+                    "summary": "Recent alert, anomaly, and recovery events",
+                    "parameters": [hours_param, host_param],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/slo": {
+                "get": {
+                    "summary": "Per-endpoint and probe uptime %, P50/P95 latency, and incident MTTR",
+                    "parameters": [hours_param, host_param],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/incidents": {
+                "get": {
+                    "summary": "List tracked incidents filtered by status, window, and host",
+                    "parameters": [
+                        {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["all", "open", "acknowledged", "resolved"]}},
+                        hours_param,
+                        host_param,
+                        {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 200}},
+                    ],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/incidents/{id}/ack": {
+                "post": {
+                    "summary": "Acknowledge an open incident",
+                    "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"notes": {"type": "string"}}}}}},
+                    "responses": {"200": json_ok, "404": {"description": "Incident not found"}, "409": {"description": "Incident already resolved"}},
+                }
+            },
+            "/api/incidents/{id}/resolve": {
+                "post": {
+                    "summary": "Resolve an incident",
+                    "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"notes": {"type": "string"}}}}}},
+                    "responses": {"200": json_ok, "404": {"description": "Incident not found"}},
+                }
+            },
+            "/api/silences": {
+                "get": {
+                    "summary": "List active maintenance silence windows",
+                    "parameters": [{"name": "include_expired", "in": "query", "schema": {"type": "boolean"}}],
+                    "responses": {"200": json_ok, "401": auth_err},
+                },
+                "post": {
+                    "summary": "Create a runtime maintenance silence window",
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object"}}}},
+                    "responses": {"201": json_ok, "400": bad_req},
+                },
+            },
+            "/api/silences/{id}": {
+                "delete": {
+                    "summary": "Remove a runtime silence window",
+                    "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": {"200": json_ok, "400": bad_req, "404": {"description": "Silence not found"}},
+                }
+            },
+            "/api/forecast": {
+                "get": {
+                    "summary": "Linear-regression disk exhaustion ETA, memory drift flag, and CPU trend",
+                    "parameters": [hours_param, host_param],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/audit": {
+                "get": {
+                    "summary": "Recent operator and system audit log entries",
+                    "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}}],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/logs": {
+                "get": {
+                    "summary": "Recent log watcher regex matches and watch statuses",
+                    "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50, "maximum": 500}}],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/ports": {
+                "get": {
+                    "summary": "Active listening inet sockets with PID and process name",
+                    "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "default": 25, "maximum": 200}}],
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/config": {
+                "get": {
+                    "summary": "Active configuration with all secrets and webhook URLs redacted",
+                    "responses": {"200": json_ok, "401": auth_err},
+                }
+            },
+            "/api/config/thresholds": {
+                "post": {
+                    "summary": "Validate and atomically update warning/critical thresholds and trigger hot-reload",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "cpu_limit": {"type": "number"},
+                                        "cpu_critical": {"type": "number"},
+                                        "memory_limit": {"type": "number"},
+                                        "memory_critical": {"type": "number"},
+                                        "disk_limit": {"type": "number"},
+                                        "disk_critical": {"type": "number"},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": json_ok, "400": bad_req, "503": {"description": "Threshold updater unavailable"}},
+                }
+            },
+            "/api/report": {
+                "get": {
+                    "summary": "Downloadable Executive Health & SLA Report (html, md, or json)",
+                    "parameters": [
+                        {"name": "format", "in": "query", "schema": {"type": "string", "enum": ["html", "md", "json"], "default": "html"}},
+                        hours_param,
+                        host_param,
+                    ],
+                    "responses": {"200": {"description": "Generated report"}, "400": bad_req},
+                }
+            },
+            "/api/ingest": {
+                "post": {
+                    "summary": "Bearer-authenticated multi-host snapshot ingestion (bypasses Basic Auth)",
+                    "security": [{"BearerAuth": []}],
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["metrics"]}}}},
+                    "responses": {"200": json_ok, "400": bad_req, "401": auth_err, "413": {"description": "Payload too large"}, "429": {"description": "Rate limit exceeded"}},
+                }
+            },
+            "/api/export.csv": {
+                "get": {
+                    "summary": "Download historical metric samples as CSV",
+                    "parameters": [hours_param, host_param],
+                    "responses": {"200": {"description": "CSV export", "content": {"text/csv": {"schema": {"type": "string"}}}}},
+                }
+            },
+            "/api/stream": {
+                "get": {
+                    "summary": "Server-Sent Events (SSE) real-time telemetry snapshot stream",
+                    "parameters": [host_param],
+                    "responses": {"200": {"description": "SSE event stream", "content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+                }
+            },
+            "/api/test-alert": {
+                "post": {
+                    "summary": "Send a test notification to all configured webhook and email channels",
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                    "responses": {"200": json_ok, "429": {"description": "Rate limit exceeded"}},
+                }
+            },
+            "/api/openapi.json": {
+                "get": {
+                    "summary": "OpenAPI 3.0.3 specification document",
+                    "responses": {"200": json_ok},
+                }
+            },
+        },
+    }
 
 
 def build_csv_export(rows):
@@ -791,8 +570,8 @@ def _format_labels(labels):
     return "{" + ",".join(pairs) + "}"
 
 
-def build_prometheus_metrics(state, alert_manager=None, fallback_collector=None):
-    """Render current multi-host telemetry and alert counts in Prometheus text format."""
+def build_prometheus_metrics(state, alert_manager=None, fallback_collector=None, db_path=None, disk_critical=90.0):
+    """Render current multi-host telemetry, probes, custom metrics, forecasts, and alert counts in Prometheus format."""
     snapshots = state.get_all_snapshots()
     if not snapshots and fallback_collector is not None:
         snap = fallback_collector()
@@ -823,6 +602,12 @@ def build_prometheus_metrics(state, alert_manager=None, fallback_collector=None)
     disk_write_samples = []
     ep_up_samples = []
     ep_lat_samples = []
+    probe_up_samples = []
+    probe_lat_samples = []
+    tls_days_samples = []
+    custom_samples = []
+    disk_eta_samples = []
+    mem_drift_samples = []
     alert_samples = []
     seen_alert_hosts = set()
 
@@ -831,6 +616,7 @@ def build_prometheus_metrics(state, alert_manager=None, fallback_collector=None)
         status = host_statuses.get(host_name, {"online": True})
         online_samples.append(({"host": host_name}, 1 if status.get("online", True) else 0))
         seen_alert_hosts.add(host_name)
+        host_disk_crit = float(disk_critical)
 
         for m in snap.get("metrics") or []:
             m_name = m.get("name")
@@ -838,10 +624,16 @@ def build_prometheus_metrics(state, alert_manager=None, fallback_collector=None)
                 cpu_samples.append(({"host": host_name}, f"{float(m['usage']):.2f}"))
             elif m_name == "Memory" and m.get("usage") is not None:
                 mem_samples.append(({"host": host_name}, f"{float(m['usage']):.2f}"))
-            elif m_name == "Disk" and m.get("usage") is not None and not snap.get("disks"):
-                disk_pct_samples.append(
-                    ({"host": host_name, "mountpoint": "primary", "device": "primary", "fstype": ""}, f"{float(m['usage']):.2f}")
-                )
+            elif m_name == "Disk":
+                if m.get("critical") is not None:
+                    try:
+                        host_disk_crit = float(m["critical"])
+                    except (TypeError, ValueError):
+                        pass
+                if m.get("usage") is not None and not snap.get("disks"):
+                    disk_pct_samples.append(
+                        ({"host": host_name, "mountpoint": "primary", "device": "primary", "fstype": ""}, f"{float(m['usage']):.2f}")
+                    )
 
         for d in snap.get("disks") or []:
             labels = {
@@ -875,6 +667,49 @@ def build_prometheus_metrics(state, alert_manager=None, fallback_collector=None)
             if ep.get("latency_ms") is not None:
                 ep_lat_samples.append((ep_labels, f"{float(ep['latency_ms']):.2f}"))
 
+        for pr in snap.get("probes") or []:
+            p_type = str(pr.get("type") or "probe").lower()
+            p_target = pr.get("url") or pr.get("target") or ""
+            p_labels = {
+                "host": host_name,
+                "name": pr.get("name", ""),
+                "type": p_type,
+                "target": p_target,
+            }
+            probe_up_samples.append((p_labels, 1 if pr.get("ok") else 0))
+            if pr.get("latency_ms") is not None:
+                probe_lat_samples.append((p_labels, f"{float(pr['latency_ms']):.2f}"))
+            if p_type == "tls" and pr.get("days_remaining") is not None:
+                tls_labels = {
+                    "host": host_name,
+                    "name": pr.get("name", ""),
+                    "target": p_target,
+                }
+                tls_days_samples.append((tls_labels, f"{float(pr['days_remaining']):.2f}"))
+
+        for cm in snap.get("custom_metrics") or []:
+            if cm.get("name") and cm.get("value") is not None:
+                try:
+                    c_val = float(cm["value"])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(c_val):
+                    custom_samples.append(({"host": host_name, "name": str(cm["name"])}, f"{c_val:.4f}"))
+
+        if db_path is not None:
+            fc = forecasting.forecast_from_db(
+                hours=24,
+                host=host_name,
+                db_path=db_path,
+                disk_critical=host_disk_crit,
+            )
+            days_left = (fc.get("disk") or {}).get("days_to_critical")
+            if days_left is not None:
+                disk_eta_samples.append(({"host": host_name}, f"{float(days_left):.2f}"))
+            mem_slope = (fc.get("memory") or {}).get("slope_pct_per_hour")
+            if mem_slope is not None:
+                mem_drift_samples.append(({"host": host_name}, f"{float(mem_slope):.4f}"))
+
         anom_count = len(snap.get("anomalies") or [])
         warn_count = active_counts.get((host_name, "WARNING"), 0) + (active_counts.get(("", "WARNING"), 0) if len(snapshots) == 1 else 0)
         crit_count = active_counts.get((host_name, "CRITICAL"), 0) + (active_counts.get(("", "CRITICAL"), 0) if len(snapshots) == 1 else 0)
@@ -899,6 +734,12 @@ def build_prometheus_metrics(state, alert_manager=None, fallback_collector=None)
     add_metric("server_health_disk_write_kbps", "Disk write throughput in KB/s.", disk_write_samples)
     add_metric("server_health_endpoint_up", "HTTP health check status (1=up, 0=down).", ep_up_samples)
     add_metric("server_health_endpoint_latency_ms", "HTTP health check latency in milliseconds.", ep_lat_samples)
+    add_metric("server_health_probe_up", "Synthetic probe status (1=up, 0=down).", probe_up_samples)
+    add_metric("server_health_probe_latency_ms", "Synthetic probe latency in milliseconds.", probe_lat_samples)
+    add_metric("server_health_tls_cert_days_remaining", "Days remaining until TLS certificate expiry.", tls_days_samples)
+    add_metric("server_health_custom_metric", "Custom metric reported by enabled plugins.", custom_samples)
+    add_metric("server_health_disk_days_to_critical", "Projected days until disk reaches critical threshold.", disk_eta_samples)
+    add_metric("server_health_memory_drift_pct_per_hour", "Linear-regression memory usage drift rate (%/hour).", mem_drift_samples)
     add_metric("server_health_active_alerts", "Active alert and anomaly count by host and severity.", alert_samples)
 
     return "\n".join(lines) + "\n"
@@ -1069,9 +910,27 @@ def create_server(
     anomaly_detector=None,
     stale_after_seconds=None,
     alert_callback=None,
+    max_body_bytes=MAX_INGEST_BYTES,
+    rate_limits=None,
+    web_auth=None,
+    web_auth_provider=None,
+    disk_critical=90.0,
+    disk_critical_provider=None,
+    static_dir=STATIC_DIR,
+    log_watcher=None,
+    ports_collector=None,
+    config_provider=None,
+    threshold_updater=None,
+    config_reload_callback=None,
 ):
     if stale_after_seconds is not None:
         state.set_stale_after(stale_after_seconds)
+
+    started_at = time.monotonic()
+    body_limit = max(1, int(max_body_bytes))
+    rate_limiter = RateLimiter(limits=rate_limits)
+    resolved_static_dir = Path(static_dir)
+    active_ports_collector = ports_collector or telemetry.collect_listening_ports
 
     def _expected_token():
         if token_provider is not None:
@@ -1079,6 +938,25 @@ def create_server(
         if api_token is not None:
             return str(api_token).strip()
         return (os.environ.get("HEALTH_API_TOKEN") or "").strip()
+
+    def _current_web_auth():
+        raw = web_auth_provider() if web_auth_provider is not None else (web_auth or {})
+        enabled = bool((raw or {}).get("enabled", False))
+        username = str((raw or {}).get("username") or "admin").strip() or "admin"
+        env_pw = os.environ.get("HEALTH_WEB_PASSWORD")
+        if env_pw is not None and env_pw != "":
+            password = env_pw
+        else:
+            password = str((raw or {}).get("password") or "")
+        return {"enabled": enabled, "username": username, "password": password}
+
+    def _current_disk_critical():
+        if disk_critical_provider is not None:
+            try:
+                return float(disk_critical_provider())
+            except (TypeError, ValueError):
+                return 90.0
+        return float(disk_critical)
 
     def _build_live_payload(host_filter):
         snap = state.get(host_filter)
@@ -1093,15 +971,45 @@ def create_server(
         def log_message(self, format, *args):  # noqa: A002 - silence default stderr logs
             logger.debug("Web %s - %s", self.address_string(), format % args)
 
-        def _send(self, body_bytes, content_type, status=200, extra_headers=None):
+        def _client_ip(self):
+            return self.client_address[0] if self.client_address else "unknown"
+
+        def _actor(self):
+            auth_user = getattr(self, "_auth_user", None)
+            if auth_user:
+                return str(auth_user)
+            return f"operator:{self._client_ip()}"
+
+        def _drain_unread_body(self, max_bytes=65536):
+            if getattr(self, "_body_read", False):
+                return
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                return
+            try:
+                content_len = int(raw_len)
+            except ValueError:
+                return
+            if content_len <= 0:
+                return
+            remaining = min(content_len, int(max_bytes))
+            self._body_read = True
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
+        def _send(self, body_bytes, content_type, status=200, extra_headers=None, cache_control="no-store"):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body_bytes)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             for k, v in (extra_headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body_bytes)
+            if body_bytes:
+                self.wfile.write(body_bytes)
 
         def _send_json(self, payload, status=200, extra_headers=None):
             self._send(
@@ -1111,23 +1019,98 @@ def create_server(
                 extra_headers=extra_headers,
             )
 
+        def _serve_static_file(self, file_path):
+            data = file_path.read_bytes()
+            etag = _etag_for_bytes(data)
+            cache_ctrl = "public, max-age=0, must-revalidate"
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_ctrl)
+                self.end_headers()
+                return
+            self._send(
+                data,
+                _guess_mime_type(file_path),
+                status=200,
+                extra_headers={"ETag": etag},
+                cache_control=cache_ctrl,
+            )
+
+        def _check_basic_auth(self):
+            cfg = _current_web_auth()
+            if not cfg["enabled"]:
+                self._auth_user = None
+                return True
+            if not cfg["password"]:
+                self._drain_unread_body(max_bytes=65536)
+                self._send_json(
+                    {"error": "Web authentication password is not configured."},
+                    status=401,
+                    extra_headers={"WWW-Authenticate": 'Basic realm="Server Health Monitor"'},
+                )
+                return False
+            auth_header = self.headers.get("Authorization") or ""
+            scheme, _, encoded = auth_header.partition(" ")
+            if scheme.lower() != "basic" or not encoded:
+                self._drain_unread_body(max_bytes=65536)
+                self._send_json(
+                    {"error": "Authentication required."},
+                    status=401,
+                    extra_headers={"WWW-Authenticate": 'Basic realm="Server Health Monitor"'},
+                )
+                return False
+            try:
+                decoded = base64.b64decode(encoded.strip(), validate=True).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                self._drain_unread_body(max_bytes=65536)
+                self._send_json(
+                    {"error": "Invalid Basic authentication header."},
+                    status=401,
+                    extra_headers={"WWW-Authenticate": 'Basic realm="Server Health Monitor"'},
+                )
+                return False
+            user, sep, password = decoded.partition(":")
+            user_ok = hmac.compare_digest(user.encode("utf-8"), cfg["username"].encode("utf-8"))
+            pw_ok = hmac.compare_digest(password.encode("utf-8"), cfg["password"].encode("utf-8"))
+            if not (sep and user_ok and pw_ok):
+                self._drain_unread_body(max_bytes=65536)
+                self._send_json(
+                    {"error": "Invalid credentials."},
+                    status=401,
+                    extra_headers={"WWW-Authenticate": 'Basic realm="Server Health Monitor"'},
+                )
+                return False
+            self._auth_user = user
+            return True
+
         def _read_json_body(self):
-            raw_len = self.headers.get("Content-Length", "0")
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            raw_len_header = self.headers.get("Content-Length")
+            if "chunked" in te and raw_len_header is None:
+                return None, ("Content-Length header is required.", 411)
+            raw_len = raw_len_header if raw_len_header is not None else "0"
             try:
                 content_len = int(raw_len)
             except ValueError:
                 return None, ("Invalid Content-Length header.", 400)
             if content_len < 0:
                 return None, ("Invalid Content-Length header.", 400)
-            if content_len > MAX_INGEST_BYTES:
-                return None, ("Payload too large.", 413)
+            if content_len > body_limit:
+                self._drain_unread_body(max_bytes=body_limit + 65536)
+                return None, (f"Payload too large (max {body_limit} bytes).", 413)
             if content_len == 0:
+                self._body_read = True
                 return {}, None
             raw = self.rfile.read(content_len)
+            self._body_read = True
             try:
-                return json.loads(raw.decode("utf-8")), None
+                parsed = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 return None, ("Invalid JSON body.", 400)
+            if not isinstance(parsed, dict):
+                return None, ("JSON body must be an object.", 400)
+            return parsed, None
 
         def _check_bearer_auth(self):
             expected = _expected_token()
@@ -1141,7 +1124,20 @@ def create_server(
                 return False, "Invalid bearer token."
             return True, None
 
+        def _check_rate_limit(self, bucket):
+            allowed, retry_after = rate_limiter.allow(bucket, self._client_ip())
+            if not allowed:
+                self._drain_unread_body(max_bytes=65536)
+                self._send_json(
+                    {"error": f"Rate limit exceeded for '{bucket}'. Retry in {retry_after}s."},
+                    status=429,
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return False
+            return True
+
         def do_GET(self):  # noqa: N802
+            self._body_read = False
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
             try:
@@ -1151,8 +1147,50 @@ def create_server(
             host_param = (qs.get("host", ["all"])[0] or "all").strip()
             db_host = None if host_param.lower() == "all" else host_param
 
+            if parsed.path == "/healthz":
+                db_health = database.check_db_health(db_path=db_path)
+                hosts_status = state.get_hosts_status()
+                online_count = sum(1 for h in hosts_status if h.get("online"))
+                last_age = min((h["seconds_since_heartbeat"] for h in hosts_status), default=None)
+                healthy = bool(db_health.get("connected"))
+                payload = {
+                    "status": "ok" if healthy else "degraded",
+                    "version": "7.0",
+                    "uptime_seconds": round(max(0.0, time.monotonic() - started_at), 2),
+                    "database": db_health,
+                    "collector": {
+                        "hosts_total": len(hosts_status),
+                        "hosts_online": online_count,
+                        "stale_after_seconds": state.stale_after_seconds,
+                        "last_update_age_seconds": last_age,
+                    },
+                }
+                self._send_json(payload, status=200 if healthy else 503)
+                return
+
+            if not self._check_basic_auth():
+                return
+
             if parsed.path in ("/", "/index.html"):
-                self._send(DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                index_file = resolved_static_dir / "index.html"
+                if index_file.is_file():
+                    self._serve_static_file(index_file)
+                else:
+                    self._send(DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                return
+
+            if parsed.path.startswith("/static/"):
+                raw_subpath = parsed.path[len("/static/"):]
+                asset_path, err_status = _resolve_static_asset(raw_subpath, static_dir=resolved_static_dir)
+                if err_status is not None:
+                    msg = "Forbidden" if err_status == 403 else "Not found"
+                    self._send_json({"error": msg}, status=err_status)
+                    return
+                self._serve_static_file(asset_path)
+                return
+
+            if parsed.path == "/api/openapi.json":
+                self._send_json(build_openapi_spec())
                 return
 
             if parsed.path == "/api/live":
@@ -1172,6 +1210,7 @@ def create_server(
             if parsed.path == "/api/history":
                 samples = database.get_history(hours=hours, limit=500, db_path=db_path, host=db_host)
                 summary = database.get_summary(hours=hours, db_path=db_path, host=db_host)
+                resolution = "hourly" if any(s.get("resolution") == "hourly" for s in samples) else "raw"
                 det = anomaly_detector
                 anomalies = telemetry.AnomalyDetector.evaluate_series(
                     samples,
@@ -1184,6 +1223,7 @@ def create_server(
                     {
                         "hours": hours,
                         "host": host_param,
+                        "resolution": resolution,
                         "summary": summary,
                         "samples": samples,
                         "anomalies": anomalies,
@@ -1191,15 +1231,137 @@ def create_server(
                 )
                 return
 
+            if parsed.path == "/api/forecast":
+                fc = forecasting.forecast_from_db(
+                    hours=hours,
+                    host=db_host,
+                    db_path=db_path,
+                    disk_critical=_current_disk_critical(),
+                )
+                self._send_json(fc)
+                return
+
+            if parsed.path == "/api/audit":
+                try:
+                    limit = max(1, min(500, int(qs.get("limit", ["50"])[0])))
+                except ValueError:
+                    limit = 50
+                events = database.get_audit_log(limit=limit, db_path=db_path)
+                self._send_json({"limit": limit, "count": len(events), "events": events})
+                return
+
+            if parsed.path == "/api/logs":
+                try:
+                    limit = max(1, min(500, int(qs.get("limit", ["50"])[0])))
+                except ValueError:
+                    limit = 50
+                if log_watcher is None:
+                    self._send_json({"limit": limit, "count": 0, "events": [], "watches": []})
+                    return
+                events = log_watcher.get_recent_matches(limit=limit)
+                watches = log_watcher.get_status()
+                self._send_json({"limit": limit, "count": len(events), "events": events, "watches": watches})
+                return
+
+            if parsed.path == "/api/ports":
+                try:
+                    limit = max(1, min(200, int(qs.get("limit", ["25"])[0])))
+                except ValueError:
+                    limit = 25
+                ports = active_ports_collector(limit=limit)
+                self._send_json({"limit": limit, "count": len(ports), "ports": ports})
+                return
+
+            if parsed.path == "/api/config":
+                raw_cfg = config_provider() if config_provider is not None else {}
+                self._send_json(sanitize_config(raw_cfg))
+                return
+
             if parsed.path == "/api/alerts":
                 alerts = database.get_recent_alerts(hours=hours, limit=200, db_path=db_path, host=db_host)
                 self._send_json({"hours": hours, "host": host_param, "alerts": alerts})
                 return
 
+            if parsed.path == "/api/slo":
+                slo = database.compute_slo(hours=hours, host=db_host, db_path=db_path)
+                self._send_json(slo)
+                return
+
+            if parsed.path == "/api/incidents":
+                status_param = (qs.get("status", ["all"])[0] or "all").strip().lower()
+                raw_hours = qs.get("hours", [None])[0]
+                inc_hours = None
+                if raw_hours is not None and str(raw_hours).strip() != "":
+                    try:
+                        inc_hours = max(1, min(720, int(raw_hours)))
+                    except ValueError:
+                        inc_hours = None
+                try:
+                    limit = max(1, min(1000, int(qs.get("limit", ["200"])[0])))
+                except ValueError:
+                    limit = 200
+                incidents = database.get_incidents(
+                    status=status_param,
+                    hours=inc_hours,
+                    host=db_host,
+                    limit=limit,
+                    db_path=db_path,
+                )
+                counts = {
+                    "open": sum(1 for i in incidents if i.get("status") == "open"),
+                    "acknowledged": sum(1 for i in incidents if i.get("status") == "acknowledged"),
+                    "resolved": sum(1 for i in incidents if i.get("status") == "resolved"),
+                }
+                self._send_json(
+                    {
+                        "status": status_param,
+                        "host": host_param,
+                        "hours": inc_hours,
+                        "counts": counts,
+                        "incidents": incidents,
+                    }
+                )
+                return
+
+            if parsed.path == "/api/silences":
+                include_expired = (qs.get("include_expired", ["0"])[0] or "").lower() in ("1", "true", "yes")
+                silences = alert_manager.get_silences(include_expired=include_expired) if alert_manager is not None else []
+                self._send_json(
+                    {
+                        "silences": silences,
+                        "active_count": sum(1 for s in silences if s.get("active")),
+                    }
+                )
+                return
+
+            if parsed.path == "/api/report":
+                fmt = (qs.get("format", ["html"])[0] or "html").strip().lower()
+                try:
+                    content, content_type, ext = reporting.generate_report(
+                        fmt=fmt,
+                        hours=hours,
+                        host=db_host,
+                        db_path=db_path,
+                        anomaly_detector=anomaly_detector,
+                        disk_critical=_current_disk_critical(),
+                    )
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+                suffix = f"_{_safe_filename_part(db_host)}" if db_host else ""
+                self._send(
+                    content.encode("utf-8"),
+                    content_type,
+                    extra_headers={
+                        "Content-Disposition": f'attachment; filename="health_report{suffix}_{hours}h.{ext}"'
+                    },
+                )
+                return
+
             if parsed.path == "/api/export.csv":
                 samples = database.get_history(hours=hours, limit=10000, db_path=db_path, host=db_host)
                 csv_text = build_csv_export(samples)
-                suffix = f"_{db_host}" if db_host else ""
+                suffix = f"_{_safe_filename_part(db_host)}" if db_host else ""
                 self._send(
                     csv_text.encode("utf-8"),
                     "text/csv; charset=utf-8",
@@ -1216,6 +1378,8 @@ def create_server(
                     state,
                     alert_manager=alert_manager,
                     fallback_collector=fallback_collector,
+                    db_path=db_path,
+                    disk_critical=_current_disk_critical(),
                 )
                 self._send(body.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
                 return
@@ -1255,11 +1419,16 @@ def create_server(
                 logger.debug("SSE client disconnected")
 
         def do_POST(self):  # noqa: N802
+            self._body_read = False
             parsed = urlparse(self.path)
 
             if parsed.path == "/api/ingest":
+                if not self._check_rate_limit("ingest"):
+                    return
+
                 ok, err = self._check_bearer_auth()
                 if not ok:
+                    self._drain_unread_body(max_bytes=65536)
                     self._send_json(
                         {"error": err},
                         status=401,
@@ -1314,6 +1483,13 @@ def create_server(
                     disk_write_kbps=float(io_rates.get("disk_write_kbps", 0.0)),
                     host=host_name,
                 )
+                combined_checks = list(payload.get("endpoints") or []) + list(payload.get("probes") or [])
+                database.log_endpoint_checks(
+                    combined_checks,
+                    db_path=db_path,
+                    timestamp=payload.get("timestamp"),
+                    host=host_name,
+                )
 
                 if alert_callback is not None:
                     alert_callback(payload, host_name)
@@ -1322,7 +1498,48 @@ def create_server(
                 self._send_json({"status": "accepted", "host": host_name, "anomalies": detected})
                 return
 
+            if not self._check_basic_auth():
+                return
+
+            if parsed.path == "/api/config/thresholds":
+                payload, body_err = self._read_json_body()
+                if body_err is not None:
+                    msg, status_code = body_err
+                    self._send_json({"error": msg}, status=status_code)
+                    return
+
+                if threshold_updater is None:
+                    self._send_json({"error": "Threshold editing is not configured."}, status=503)
+                    return
+
+                try:
+                    updated_thresholds = threshold_updater(payload)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+                except OSError as exc:
+                    self._send_json({"error": f"Failed to persist configuration: {exc}"}, status=500)
+                    return
+
+                reloaded = False
+                if config_reload_callback is not None:
+                    reloaded = bool(config_reload_callback())
+
+                detail = ", ".join(f"{k}={v}" for k, v in sorted(updated_thresholds.items()))
+                database.log_audit_event(
+                    "thresholds_updated",
+                    actor=self._actor(),
+                    target="config.yaml",
+                    detail=detail,
+                    db_path=db_path,
+                )
+                self._send_json({"ok": True, "thresholds": updated_thresholds, "reloaded": reloaded})
+                return
+
             if parsed.path == "/api/test-alert":
+                if not self._check_rate_limit("test_alert"):
+                    return
+
                 payload, body_err = self._read_json_body()
                 if body_err is not None:
                     msg, status_code = body_err
@@ -1344,7 +1561,115 @@ def create_server(
                     message=payload.get("message"),
                     host=payload.get("host"),
                 )
+                database.log_audit_event(
+                    "test_alert",
+                    actor=self._actor(),
+                    target=str(payload.get("host") or "all"),
+                    detail=str(result.get("message") or ""),
+                    db_path=db_path,
+                )
                 self._send_json(result)
+                return
+
+            inc_match = _INCIDENT_ACTION_RE.match(parsed.path)
+            if inc_match:
+                inc_id = int(inc_match.group(1))
+                action = inc_match.group(2)
+                payload, body_err = self._read_json_body()
+                if body_err is not None:
+                    msg, status_code = body_err
+                    self._send_json({"error": msg}, status=status_code)
+                    return
+
+                notes = payload.get("notes")
+                try:
+                    if action == "ack":
+                        incident = database.acknowledge_incident(inc_id, notes=notes, db_path=db_path)
+                    else:
+                        incident = database.resolve_incident(inc_id, notes=notes, db_path=db_path)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=409)
+                    return
+
+                if incident is None:
+                    self._send_json({"error": f"Incident {inc_id} not found."}, status=404)
+                    return
+
+                database.log_audit_event(
+                    "ack_incident" if action == "ack" else "resolve_incident",
+                    actor=self._actor(),
+                    target=f"incident:{inc_id}",
+                    detail=str(notes or f"host={incident.get('host')} metric={incident.get('metric')}"),
+                    db_path=db_path,
+                )
+                self._send_json({"ok": True, "incident": incident})
+                return
+
+            if parsed.path == "/api/silences":
+                payload, body_err = self._read_json_body()
+                if body_err is not None:
+                    msg, status_code = body_err
+                    self._send_json({"error": msg}, status=status_code)
+                    return
+
+                if alert_manager is None:
+                    self._send_json({"error": "Alert manager is not initialized."}, status=503)
+                    return
+
+                try:
+                    silence = alert_manager.add_silence(
+                        ends_at=payload.get("ends_at"),
+                        starts_at=payload.get("starts_at"),
+                        duration_minutes=payload.get("duration_minutes"),
+                        duration_seconds=payload.get("duration_seconds"),
+                        host=payload.get("host", "*"),
+                        metric=payload.get("metric", "*"),
+                        reason=payload.get("reason", "Maintenance window"),
+                        source="api",
+                    )
+                except (TypeError, ValueError) as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+
+                database.log_audit_event(
+                    "create_silence",
+                    actor=self._actor(),
+                    target=f"silence:{silence['id']}",
+                    detail=f"host={silence['host']} metric={silence['metric']} reason={silence['reason']}",
+                    db_path=db_path,
+                )
+                self._send_json({"ok": True, "silence": silence}, status=201)
+                return
+
+            self._send_json({"error": "Not found"}, status=404)
+
+        def do_DELETE(self):  # noqa: N802
+            self._body_read = False
+            if not self._check_basic_auth():
+                return
+            parsed = urlparse(self.path)
+            sil_match = _SILENCE_DELETE_RE.match(parsed.path)
+            if sil_match:
+                if alert_manager is None:
+                    self._send_json({"error": "Alert manager is not initialized."}, status=503)
+                    return
+                silence_id = sil_match.group(1)
+                try:
+                    removed = alert_manager.remove_silence(silence_id)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+                if removed is None:
+                    self._send_json({"error": f"Silence '{silence_id}' not found."}, status=404)
+                    return
+                database.log_audit_event(
+                    "delete_silence",
+                    actor=self._actor(),
+                    target=f"silence:{silence_id}",
+                    detail=f"host={removed.get('host')} metric={removed.get('metric')}",
+                    db_path=db_path,
+                )
+                self._send_json({"ok": True, "deleted": removed})
                 return
 
             self._send_json({"error": "Not found"}, status=404)
@@ -1364,6 +1689,18 @@ def start_background_server(
     anomaly_detector=None,
     stale_after_seconds=None,
     alert_callback=None,
+    max_body_bytes=MAX_INGEST_BYTES,
+    rate_limits=None,
+    web_auth=None,
+    web_auth_provider=None,
+    disk_critical=90.0,
+    disk_critical_provider=None,
+    static_dir=STATIC_DIR,
+    log_watcher=None,
+    ports_collector=None,
+    config_provider=None,
+    threshold_updater=None,
+    config_reload_callback=None,
 ):
     server = create_server(
         state,
@@ -1377,6 +1714,18 @@ def start_background_server(
         anomaly_detector=anomaly_detector,
         stale_after_seconds=stale_after_seconds,
         alert_callback=alert_callback,
+        max_body_bytes=max_body_bytes,
+        rate_limits=rate_limits,
+        web_auth=web_auth,
+        web_auth_provider=web_auth_provider,
+        disk_critical=disk_critical,
+        disk_critical_provider=disk_critical_provider,
+        static_dir=static_dir,
+        log_watcher=log_watcher,
+        ports_collector=ports_collector,
+        config_provider=config_provider,
+        threshold_updater=threshold_updater,
+        config_reload_callback=config_reload_callback,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True, name="web-dashboard")
     thread.start()

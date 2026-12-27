@@ -1,12 +1,13 @@
-"""Extended system telemetry & Z-score anomaly detection (v4.0).
+"""Extended system telemetry & Z-score anomaly detection (v7.0).
 
 Provides:
-- collect_system_info()    : hostname, OS, CPU count, uptime, boot time
-- collect_core_metrics()   : CPU, Memory, and primary Disk usage
-- collect_all_disks()      : per-mountpoint disk usage
-- collect_top_processes()  : top processes sorted by memory/CPU
-- IOTracker                : Network and Disk throughput rates (KB/s)
-- AnomalyDetector          : rolling Z-score spike detector (default last 30 samples)
+- collect_system_info()     : hostname, OS, CPU count, uptime, boot time
+- collect_core_metrics()    : CPU, Memory, and primary Disk usage
+- collect_all_disks()       : per-mountpoint disk usage
+- collect_top_processes()   : top processes sorted by memory/CPU
+- collect_listening_ports() : active listening network sockets with PID/process
+- IOTracker                 : Network and Disk throughput rates (KB/s)
+- AnomalyDetector           : rolling Z-score spike detector (default last 30 samples)
 """
 import math
 import platform
@@ -131,6 +132,62 @@ def collect_top_processes(limit=5):
 
     procs.sort(key=lambda p: (p["memory_percent"], p["cpu_percent"]), reverse=True)
     return procs[:limit]
+
+
+def collect_listening_ports(limit=25):
+    """Return active listening inet sockets with proto, address, port, pid, and process."""
+    capped = max(1, min(200, int(limit)))
+    entries = []
+    seen = set()
+    proc_name_cache = {}
+    try:
+        connections = psutil.net_connections(kind="inet")
+    except (psutil.AccessDenied, PermissionError, OSError):
+        return []
+
+    for conn in connections:
+        try:
+            if getattr(conn, "status", None) != psutil.CONN_LISTEN:
+                continue
+            laddr = getattr(conn, "laddr", None)
+            if not laddr or not hasattr(laddr, "port"):
+                continue
+            is_v6 = getattr(conn, "family", None) == socket.AF_INET6
+            is_udp = getattr(conn, "type", None) == socket.SOCK_DGRAM
+            proto = ("udp6" if is_v6 else "udp") if is_udp else ("tcp6" if is_v6 else "tcp")
+            address = str(laddr.ip)
+            port = int(laddr.port)
+            pid = conn.pid
+            key = (proto, address, port, pid)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            proc_name = ""
+            if pid:
+                if pid in proc_name_cache:
+                    proc_name = proc_name_cache[pid]
+                else:
+                    try:
+                        proc_name = psutil.Process(pid).name() or ""
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, PermissionError, OSError):
+                        proc_name = ""
+                    proc_name_cache[pid] = proc_name
+
+            entries.append(
+                {
+                    "proto": proto,
+                    "address": address,
+                    "port": port,
+                    "pid": pid,
+                    "process": proc_name or "-",
+                }
+            )
+        except (psutil.AccessDenied, PermissionError, OSError):
+            continue
+
+    entries.sort(key=lambda item: (item["port"], item["proto"], item["address"]))
+    return entries[:capped]
 
 
 class IOTracker:
